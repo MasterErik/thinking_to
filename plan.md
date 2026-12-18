@@ -18,32 +18,18 @@
 
 ---
 
-## 2. Архитектурное ограничение Hermes и два режима интеграции
+## 2. Архитектура интеграции со стоковым Hermes (100% внешний плагин без патчей ядра)
 
-По текущей кодовой базе `hermes-agent` (`hermes_cli/plugins.py:118-120`, `agent/stream_delivery.py:468-495`):
-- Встроенные stream-хуки `on_stream_start`, `on_stream_delta` (включая `kind="reasoning"` при `plugins.stream_reasoning_deltas: true`) и `on_stream_end` являются **строго observer-only** (асинхронная очередь `agent/plugin_stream_hooks.py`, payload неизменяем, они не могут переписать стандартный вывод `reasoning_callback` в CLI/Desktop).
-- `LLM_EXECUTION_MIDDLEWARE` (`agent/turn_api_call.py:139`) оборачивает вызов провайдера, но не получает ссылку на `agent.reasoning_callback`.
-
-Поэтому план предусматривает поэтапную архитектуру с двумя уровнями:
-
-### Вариант A (Рекомендуемый, полная замена текста в UI):
-Минимальное универсальное расширение Plugin Surface в `hermes-agent` (в духе `plugins/AGENTS.md`: *"widen the generic plugin surface, never hardcode plugin-specific logic into core"*):
-- Новый синхронный transform-интерфейс в `hermes_cli/plugins.py` и `agent/stream_delivery.py`:
-  - `transform_reasoning_display` (или stream-фильтр на UI-ветке перед `self._call_quietly(self.reasoning_callback, text)` + принудительный `flush` перед переходом к обычному текстовому ответу / `tool_call` / `on_stream_end`).
-  - Контекст вызова: `session_id`, `turn_id`, `model`, `provider`, `delta`, `event` (`"delta" | "flush"`).
-  - При ошибке или таймауте трансформера (fail-open) в UI проходит оригинальный `delta`.
-- Плагин `thinking_to` регистрирует обработчик `transform_reasoning_display`, буферизует токены до границ предложений/абзацев и стримит в UI уже переведённый русский текст с минимальным отставанием (~1 предложение).
-
-### Вариант B (100% внешний плагин без правки ядра Hermes):
-Если не трогать `hermes-agent` вообще:
-- Плагин подписывается на существующие `on_stream_start`, `on_stream_delta` (требует `plugins.stream_reasoning_deltas: true` в `config.yaml`) и `on_stream_end`.
-- Буферизует и переводит мысли асинхронно в фоне; оригинальный английский `reasoning` при желании скрывается через `display.show_reasoning: false`.
-- Переведённые мысли доступны через:
-  - Live-файл/поток в `<hermes_home>/plugin-data/thinking-to/live.log` (удобно читать рядом в отдельном окне/хвосте),
-  - SQLite-хранилище последних мыслей по сессиям (`plugins.plugin_storage`),
-  - Slash-команду `/thinking-to last` / `/thinking-to on|off|lang <xx>` и опциональную вкладку в Dashboard (`dashboard/`).
-
-> **Рекомендация:** реализовать ядро переводчика как чистый независимый пакет в `C:\Java\go\thinking_to`, поддерживающий **оба** режима: сразу рабочий Вариант B на текущем SDK + готовую интеграцию с `transform_reasoning_display` (Вариант A), который добавляется отдельным маленьким патчем (~35 строк) в `hermes-agent`.
+По кодовой базе `hermes-agent` v0.23.6+ (`hermes_cli/plugins.py`, `agent/stream_delivery.py`):
+- Встроенные stream-хуки `on_stream_start`, `on_stream_delta` (включая `kind="reasoning"` при `plugins.stream_reasoning_deltas: true`), `on_stream_end` и `on_session_end` работают в стоковом Hermes как observer-хуки без каких-либо правок ядра (`hermes_cli` / `agent/` не патчатся).
+- Плагин работает как **100% внешний плагин** в режиме `observer`:
+  - Подписывается на `on_stream_start`, `on_stream_delta` (требует `plugins.stream_reasoning_deltas: true` в `config.yaml`), `on_stream_end`, `on_session_end`.
+  - Буферизует и переводит мысли асинхронно в фоне (строго FIFO на поток); оригинальный `reasoning` при желании можно скрыть через `display.show_reasoning: false`.
+  - Переведённые мысли доступны через:
+    - Live-файл в `<hermes_home>/plugin-data/thinking-to/live.log` (удобно читать рядом в отдельном окне/хвосте),
+    - SQLite-хранилище последних мыслей по сессиям (`plugins.plugin_storage`),
+    - Slash-команду `/thinking-to last` / `/thinking-to status` / `/thinking-to on|off|lang <xx>`.
+  - Перевод выполняется без рекурсии либо через `ctx.register_auxiliary_task("thinking_to", ...)` + `ctx.llm.complete(..., task="thinking_to")` (когда `provider_base_url` пуст), либо прямым HTTP-запросом (`urllib.request`) при явном `provider_base_url`.
 
 ---
 
@@ -80,14 +66,13 @@ C:\Java\go\thinking_to\
 - `manifest_version: 2`
 - `name: thinking-to`
 - `provides_hooks`:
-  - для Варианта B (работает сразу): `on_stream_start`, `on_stream_delta`, `on_stream_end`, `on_session_end`
-  - для Варианта A (после патча ядра): `transform_reasoning_display`
-- `config_schema` (настраивается пользователем в `config.yaml` под `plugins.entries.thinking-to.settings`):
+  - `on_stream_start`, `on_stream_delta`, `on_stream_end`, `on_session_end` (только стандартные хуки стокового Hermes, без патчей ядра).
+- `config_schema` (настраивается пользователем в `config.yaml` под `plugins.entries.thinking-to.settings`; зарезервированный ключ `model` не используется — вместо него применяется `translator_model`):
   - `enabled` (`boolean`, default `true`)
   - `target_language` (`string`, default `"ru"`)
-  - `mode` (`string`, default `"auto"` — `"display_transform" | "observer" | "auto"`)
-  - `provider_base_url` (`string`, default `""` — если пусто, пытается взять маршрут из `auxiliary` в `config.yaml` или OpenAI-compat URL)
-  - `model` (`string`, default `"openai/gpt-oss-120b"` — или другая быстрая модель, напр. `deepseek-flash`)
+  - `mode` (`string`, default `"observer"`)
+  - `provider_base_url` (`string`, default `""` — если пусто, используется `ctx.llm` с задачей `"thinking_to"`, иначе прямой OpenAI-compat HTTP)
+  - `translator_model` (`string`, default `"openai/gpt-oss-120b"` — или другая быстрая модель, напр. `deepseek-flash`)
   - `api_key_env` (`string`, default `""` — имя env-переменной для секрета через `agent.secret_scope.get_secret`, никогда не сам ключ в конфиге)
   - `reasoning_effort` (`string`, default `"none"` — отключение reasoning у модели-переводчика для защиты от рекурсии)
   - `skip_if_target_script_ratio` (`number`, default `0.35` — порог доли символов целевого алфавита для пропуска перевода без вызова LLM)
@@ -120,56 +105,38 @@ C:\Java\go\thinking_to\
   - Перевести фрагмент внутренних размышлений модели на `<target_language>` естественным техническим языком.
   - Запрещено отвечать на вопрос внутри мыслей, добавлять свои комментарии или менять пути файлов, CLI-команды, имена символов/переменных, JSON-ключи и блоки кода.
   - Выводить только перевод.
-- Настройки вызова переводчика: `temperature: 0.1`, `reasoning: disabled / effort: none`, короткий `timeout_s` (по умолчанию `6.0`), без стриминга (короткий чанк 150–450 символов переводится за ~250–600 мс одним ответом).
-- Получение ключей и конфигурации:
-  - Использует только разрешённый Public Plugin API (`hermes_cli.config`, `agent.secret_scope.get_secret`, `plugins.plugin_storage`, `plugins.plugin_utils`), чтобы `hermes plugins validate` проходил без единого предупреждения о приватных импортах и плагин работал даже при `plugins.isolation: host`.
-  - Если у пользователя не задан отдельный `provider_base_url` / `api_key_env`, умеет аккуратно подхватывать конфиг из секции `auxiliary` (`config.yaml`) + ключи через `secret_scope`.
+- Настройки вызова переводчика: `temperature: 0.1`, `reasoning: disabled / effort: none`, короткий `timeout_s` (по умолчанию `6.0`), без стриминга.
+- Два пути маршрутизации (оба без рекурсии и без `AIAgent`):
+  1. **По умолчанию (`provider_base_url` пуст):** при регистрации плагин объявляет собственную auxiliary-задачу `ctx.register_auxiliary_task("thinking_to", defaults=...)` с `extra_body={"reasoning": {"enabled": False}}`, а перевод вызывается через `ctx.llm.complete(messages, task="thinking_to", temperature=0.1, timeout=settings.timeout_s)` (не требует флагов `allow_*_override`).
+  2. **Явный HTTP-override (`provider_base_url` задан):** прямой `POST` через `urllib.request` на OpenAI-compatible endpoint + ключи строго через `agent.secret_scope.get_secret`.
+- Используются только разрешённые символы Public Plugin API (`hermes_cli.config`, `agent.secret_scope.get_secret`, `plugins.plugin_storage`, `plugins.plugin_utils`, `ctx.register_auxiliary_task`, `ctx.llm`), чтобы `hermes plugins validate` и `hermes plugins doctor --ci` проходили без ошибок и предупреждений, а плагин работал даже при `plugins.isolation: host`.
 
 ### 5.4. Сборка и порядок чанков (`pipeline.py`)
 - Чтобы перевод предложений не перемешивался по порядку:
-  - На каждый активный `stream_id` выделяется упорядоченная очередь чанков (или один выделенный worker через `spawn_context_thread` — по правилу `plugins/AGENTS.md:113`, никогда не голый `threading.Thread`, чтобы сохранять контекст профиля).
-  - Пока чанк №2 переводится, чанк №3 уже может буферизоваться; доставка в UI/лог строго FIFO.
-  - В режиме Варианта A (`transform_reasoning_display`) поддерживается также `flush(session_id, stream_id)` с ограниченным ожиданием (например, до `timeout_s`), чтобы хвост переведённых мыслей успел отобразиться до начала финального ответа.
-  - В конце сессии (`on_session_end`) и по TTL очищаются устаревшие буферы.
+  - На каждый активный `stream_id` выделяется упорядоченная очередь чанков (один выделенный worker через `spawn_context_thread` с сохранением `contextvars`).
+  - Пока чанк №2 переводится, чанк №3 уже может буферизоваться; доставка в хранилище/лог строго FIFO.
+  - В конце сессии (`on_session_end`) и по TTL очищаются устаревшие буферы; на `on_unload` вызывается `shutdown()` с закрытием SQLite-соединений.
 
 ### 5.5. Slash-команды и диагностика (`__init__.py`, `store.py`)
 - `ctx.register_command("thinking-to", ...)`:
-  - `/thinking-to status` — текущий режим (`display_transform` / `observer`), модель-переводчик, статистика (переведено чанков, пропущено как уже на целевом языке, ошибки/фоллбэки, средняя задержка).
+  - `/thinking-to status` — текущий режим (`observer`), `translator_model`, статистика (переведено чанков, пропущено как уже на целевом языке, ошибки/фоллбэки, средняя задержка).
   - `/thinking-to last [N]` — показать последние N переведённых блоков мыслей из SQLite (`store.py`).
-  - `/thinking-to on | off` и `/thinking-to lang <code|ru|en>` — переключение настройки через `save_plugin_setting` (если доступно) или runtime override.
+  - `/thinking-to on | off` и `/thinking-to lang <code|ru|en>` — переключение настройки через `ctx.set_config` и runtime override.
 
 ---
 
-## 6. Минимальный патч ядра `hermes-agent` для Варианта A (опциональный, отдельным шагом)
+## 6. Приёмка и проверки (внешний плагин без правок ядра)
 
-Чтобы перевод подменял именно штатный блок размышлений в CLI / Desktop / Gateway:
-1. В `hermes_cli/plugins.py`: добавить `transform_reasoning_display` в `VALID_HOOKS` с контрактом (принимает `session_id, text, phase="delta"|"flush", model, provider`; возвращает переведённую строку или `None`).
-2. В `agent/stream_delivery.py`:
-   - В `_fire_reasoning_delta` (перед `self._call_quietly(self.reasoning_callback, text)`): при наличии активного хука `transform_reasoning_display` пропустить `text` через него (если вернулась непустая строка — отдать её в `reasoning_callback`; если `""` — значит буфер копит предложение; при ошибке/исключении — отдать оригинал).
-   - При первом обычном `text`-дельта, при `tool_call` и при завершении ответа модели (когда `reasoning` блок закончился) вызвать `transform_reasoning_display(..., text="", phase="flush")`, чтобы доотдать остаток буфера в `reasoning_callback`.
-3. Покрыть unit-тестами в `tests/agent/test_stream_reasoning_transform.py` (буферизация, flush, fail-open при ошибке плагина, неизменность `assistant_msg["reasoning"]` и подписей).
-
----
-
-## 7. Этапы реализации и приёмка
+Плагин не требует патчей ядра `hermes-agent` и проверяется следующими шагами:
 
 ### Этап 1. Каркас и чистая логика (TDD)
-- Создать структуру `C:\Java\go\thinking_to` (`plugin.yaml`, `README.md`, `settings.py`, `lang_detect.py`, `chunker.py`, `translator.py`, `pipeline.py`, `store.py`).
-- Написать и прогнать unit-тесты:
-  - `test_lang_detect.py` (кириллица пропускается, английский + пути Windows/блоки кода переводятся),
-  - `test_chunker.py` (корректная резка предложений, игнор точек в `server.rs` / `1.5.0` / `` `code` ``, принудительный flush),
-  - `test_translator.py` (локальный mock HTTP-сервер OpenAI Chat Completions, проверка таймаута и fail-open),
-  - `test_pipeline.py` (порядок FIFO, изоляция двух параллельных сессий).
+- Модули `C:\Java\go\thinking_to` (`plugin.yaml`, `README.md`, `settings.py`, `lang_detect.py`, `chunker.py`, `translator.py`, `pipeline.py`, `store.py`).
+- Unit-тесты в `tests/` (локальные mock HTTP-серверы и mock `ctx.llm`, без сетевых вызовов):
+  - `test_lang_detect.py`, `test_chunker.py`, `test_translator.py`, `test_settings_store.py`, `test_pipeline.py`, `test_plugin.py`.
 
-### Этап 2. Интеграция как плагин Hermes (Вариант B — без правок ядра)
-- Реализовать `register(ctx)` в `__init__.py` (хуки `on_stream_start`, `on_stream_delta`, `on_stream_end`, `on_session_end`, команда `/thinking-to`).
-- Подключить в `~/.hermes/plugins/` (symlink/копия или `hermes plugins install C:\Java\go\thinking_to`) и прогнать `hermes plugins validate`.
-- Включить `plugins.stream_reasoning_deltas: true` в `config.yaml` и проверить живой прогон на англоязычной модели: в `live.log` и `/thinking-to last` появляется связный русский перевод мыслей, а сама основная модель продолжает работать без ошибок API.
-
-### Этап 3. Живая подмена UI-потока (Вариант A — патч ядра)
-- Добавить `transform_reasoning_display` в `hermes_cli/plugins.py` и `agent/stream_delivery.py` (с сохранением `assistant_msg["reasoning"]` и `thoughtSignature` в оригинале).
-- Добавить тесты в `tests/agent/` + переключить режим плагина в `display_transform`.
-- Проверить в CLI и Desktop: размышления модели (даже при английском thinking у модели) отображаются на русском в реальном времени, а последующие ходы с tool calls не ломаются.
+### Этап 2. Интеграция со стоковым Hermes v0.23.6+
+- Прогнать `hermes plugins validate . --json` (`ok: true`, `host_ready: true`) и `hermes plugins doctor . --ci` (exit `0`, 0 ошибок, 0 предупреждений).
+- Включить `plugins.stream_reasoning_deltas: true` в `config.yaml` (опционально `display.show_reasoning: false`) и проверить живой прогон: в `live.log` и `/thinking-to last` появляется связный перевод мыслей без нарушения истории сообщений.
 
 ---
 

@@ -31,21 +31,63 @@ def _load_plugin_module(module_name: str = "thinking_to_root_plugin_test") -> An
     return module
 
 
+class _MockPluginLlm:
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
+        self.fail_mode = False
+
+    def complete(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+        self.calls.append((messages, kwargs))
+        if self.fail_mode:
+            raise RuntimeError("simulated ctx.llm failure")
+        user_text = messages[1]["content"]
+        return type(
+            "_Result",
+            (),
+            {"text": f"[RU] {user_text}", "model": "openai/gpt-oss-120b"},
+        )()
+
+
 class _MockPluginContext:
-    def __init__(self, settings: Optional[dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        settings: Optional[dict[str, Any]] = None,
+        *,
+        llm: Optional[Any] = None,
+    ) -> None:
         self.plugin_id = "thinking-to"
         self.settings: dict[str, Any] = dict(settings or {})
         self.hooks: dict[str, Callable[..., Any]] = {}
         self.commands: dict[str, dict[str, Any]] = {}
+        self.auxiliary_tasks: dict[str, dict[str, Any]] = {}
         self.unload_callbacks: list[Callable[[], None]] = []
+        self.get_config_calls: list[str] = []
         self.set_config_calls: list[tuple[str, Any]] = []
+        self.llm = llm if llm is not None else _MockPluginLlm()
 
     def get_config(self, key: str, default: Any = None) -> Any:
+        self.get_config_calls.append(key)
         return self.settings.get(key, default)
 
     def set_config(self, key: str, value: Any) -> None:
         self.set_config_calls.append((key, value))
         self.settings[key] = value
+
+    def register_auxiliary_task(
+        self,
+        key: str,
+        *,
+        display_name: str,
+        description: str,
+        defaults: Optional[dict[str, Any]] = None,
+        inherit_from: Optional[str] = None,
+    ) -> None:
+        self.auxiliary_tasks[key] = {
+            "display_name": display_name,
+            "description": description,
+            "defaults": dict(defaults or {}),
+            "inherit_from": inherit_from,
+        }
 
     def register_hook(
         self,
@@ -176,19 +218,23 @@ class TestPluginEntryPoint(unittest.TestCase):
     def _register_with_temp_store(
         self,
         settings: Optional[dict[str, Any]] = None,
+        *,
+        include_base_url: bool = True,
+        llm: Optional[Any] = None,
     ) -> _MockPluginContext:
-        cfg = {
-            "provider_base_url": self.server.base_url,
-            "model": "openai/gpt-oss-120b",
+        cfg: dict[str, Any] = {
+            "translator_model": "openai/gpt-oss-120b",
             "target_language": "ru",
             "buffer_min_chars": 20,
             "buffer_max_chars": 120,
             "flush_idle_ms": 0,
             "write_live_log": True,
         }
+        if include_base_url:
+            cfg["provider_base_url"] = self.server.base_url
         if settings:
             cfg.update(settings)
-        ctx = _MockPluginContext(cfg)
+        ctx = _MockPluginContext(cfg, llm=llm)
         self.ctx = ctx
         self.plugin_mod.register(ctx)
 
@@ -204,16 +250,21 @@ class TestPluginEntryPoint(unittest.TestCase):
         runtime.pipeline._owns_store = True
         return ctx
 
-    def test_register_hooks_kwargs_command_and_unload(self) -> None:
+    def test_register_hooks_kwargs_aux_task_command_and_unload(self) -> None:
         ctx = self._register_with_temp_store()
         expected_hooks = {
             "on_stream_start",
             "on_stream_delta",
             "on_stream_end",
             "on_session_end",
-            "transform_reasoning_display",
         }
         self.assertEqual(set(ctx.hooks.keys()), expected_hooks)
+        self.assertNotIn("transform_reasoning_display", ctx.hooks)
+
+        # Reserved key "model" must never be read or written via ctx config APIs
+        self.assertNotIn("model", ctx.get_config_calls)
+        self.assertIn("translator_model", ctx.get_config_calls)
+        self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
 
         for name, fn in ctx.hooks.items():
             sig = inspect.signature(fn)
@@ -221,6 +272,18 @@ class TestPluginEntryPoint(unittest.TestCase):
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
             self.assertTrue(has_var_kw, f"Hook {name} must accept **kwargs")
+
+        self.assertIn("thinking_to", ctx.auxiliary_tasks)
+        aux_task = ctx.auxiliary_tasks["thinking_to"]
+        self.assertEqual(
+            aux_task["defaults"],
+            {
+                "model": "openai/gpt-oss-120b",
+                "reasoning_effort": "none",
+                "timeout": 6.0,
+                "extra_body": {"reasoning": {"enabled": False}},
+            },
+        )
 
         self.assertIn("thinking-to", ctx.commands)
         self.assertEqual(ctx.commands["thinking-to"]["busy_policy"], "dispatch")
@@ -270,103 +333,57 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertIn("`main.py`", records[0].translated_text)
         self.assertTrue((self.tmp_path / "live.log").exists())
 
-        # In observer mode, transform_reasoning_display passes delta through untouched
-        self.assertEqual(
-            ctx.hooks["transform_reasoning_display"](
-                session_id="sess-obs",
-                text="passthrough",
-                phase="delta",
-            ),
-            "passthrough",
-        )
-        self.assertEqual(
-            ctx.hooks["transform_reasoning_display"](
-                session_id="sess-obs",
-                text="ignored",
-                phase="flush",
-            ),
-            "",
-        )
+    def test_ctx_llm_auxiliary_task_flow_and_fail_open(self) -> None:
+        llm = _MockPluginLlm()
+        ctx = self._register_with_temp_store(include_base_url=False, llm=llm)
 
-    def test_display_transform_and_auto_dedup(self) -> None:
-        ctx = self._register_with_temp_store({"mode": "auto", "buffer_min_chars": 20})
-
-        # Short delta buffers and returns ""
-        out1 = ctx.hooks["transform_reasoning_display"](
-            session_id="sess-auto",
-            turn_id="t1",
-            iteration=0,
-            text="Inspecting ",
-            phase="delta",
-            model="claude",
-            provider="anthropic",
-        )
-        self.assertEqual(out1, "")
-
-        # Queued observer events arriving for the same stream in auto mode must be skipped
-        ctx.hooks["on_stream_start"](session_id="sess-auto", turn_id="t1", iteration=0)
+        ctx.hooks["on_stream_start"](session_id="sess-llm", turn_id="t1", iteration=0)
         ctx.hooks["on_stream_delta"](
-            session_id="sess-auto",
+            session_id="sess-llm",
             turn_id="t1",
             iteration=0,
             kind="reasoning",
-            delta="Inspecting the repository.",
+            delta="Checking `settings.py` through ctx.llm auxiliary task.",
         )
+        ctx.hooks["on_stream_end"](session_id="sess-llm", turn_id="t1", iteration=0)
 
-        # Complete sentence on display transform emits translation
-        out2 = ctx.hooks["transform_reasoning_display"](
-            session_id="sess-auto",
-            turn_id="t1",
-            iteration=0,
-            text="the repository now. Continuing verification.",
-            phase="delta",
+        self.assertEqual(len(self.server.requests), 0)
+        self.assertEqual(len(llm.calls), 1)
+        _msgs, kwargs = llm.calls[0]
+        self.assertEqual(kwargs["task"], "thinking_to")
+        self.assertEqual(kwargs["temperature"], 0.1)
+        self.assertEqual(kwargs["timeout"], 6.0)
+        self.assertNotIn("model", kwargs)
+        self.assertNotIn("provider", kwargs)
+
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        records = rt.pipeline.store.get_last(limit=5, session_id="sess-llm")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(
+            records[0].translated_text,
+            "[RU] Checking `settings.py` through ctx.llm auxiliary task.",
         )
-        self.assertEqual(out2, "[RU] Inspecting the repository now. ")
+        self.assertFalse(records[0].fallback)
 
-        out3 = ctx.hooks["transform_reasoning_display"](
-            session_id="sess-auto",
-            turn_id="t1",
-            iteration=0,
-            text="",
-            phase="flush",
-        )
-        self.assertEqual(out3, "[RU] Continuing verification.")
-
-        ctx.hooks["on_stream_end"](session_id="sess-auto", turn_id="t1", iteration=0)
-        # Only the 2 transform_reasoning_display chunks hit the translator (observer was skipped)
-        self.assertEqual(len(self.server.requests), 2)
-
-        # Subsequent stream using observer-only works normally
-        ctx.hooks["on_stream_start"](session_id="sess-auto", turn_id="t2", iteration=0)
+        # Fail-open when ctx.llm raises
+        llm.fail_mode = True
+        ctx.hooks["on_stream_start"](session_id="sess-llm-err", turn_id="t2", iteration=0)
         ctx.hooks["on_stream_delta"](
-            session_id="sess-auto",
+            session_id="sess-llm-err",
             turn_id="t2",
             iteration=0,
             kind="reasoning",
-            delta="Second turn reasoning only via observer.",
+            delta="Fallback preserves original reasoning text.",
         )
-        ctx.hooks["on_stream_end"](session_id="sess-auto", turn_id="t2", iteration=0)
-        self.assertEqual(len(self.server.requests), 3)
+        ctx.hooks["on_stream_end"](session_id="sess-llm-err", turn_id="t2", iteration=0)
 
-        ctx.hooks["on_session_end"](session_id="sess-auto", completed=True)
-
-    def test_display_transform_fail_open_on_error(self) -> None:
-        ctx = self._register_with_temp_store(
-            {
-                "mode": "display_transform",
-                "buffer_min_chars": 15,
-                "preserve_original_on_error": False,
-            }
+        err_records = rt.pipeline.store.get_last(limit=5, session_id="sess-llm-err")
+        self.assertEqual(len(err_records), 1)
+        self.assertEqual(
+            err_records[0].translated_text,
+            "Fallback preserves original reasoning text.",
         )
-        self.server.fail_mode = True
-        # Even with preserve_original_on_error=False in settings, the UI hook itself
-        # must remain strictly fail-open so stream_delivery never breaks.
-        res = ctx.hooks["transform_reasoning_display"](
-            session_id="sess-err",
-            text="Checking error resilience. ",
-            phase="delta",
-        )
-        self.assertEqual(res, "Checking error resilience. ")
+        self.assertTrue(err_records[0].fallback)
 
     def test_slash_command_subcommands(self) -> None:
         ctx = self._register_with_temp_store()
@@ -375,7 +392,7 @@ class TestPluginEntryPoint(unittest.TestCase):
         empty_last = cmd("last")
         self.assertIn("no translated reasoning", empty_last.lower())
 
-        # Record two entries via observer
+        # Record entry via observer
         ctx.hooks["on_stream_delta"](
             session_id="sess-cmd",
             turn_id="t1",
@@ -386,7 +403,8 @@ class TestPluginEntryPoint(unittest.TestCase):
 
         status_out = cmd("status")
         self.assertIn("thinking-to: on", status_out)
-        self.assertIn("model=openai/gpt-oss-120b", status_out)
+        self.assertIn("mode=observer", status_out)
+        self.assertIn("translator_model=openai/gpt-oss-120b", status_out)
         self.assertIn("translated=1", status_out)
 
         last_out = cmd("last 1")
@@ -399,11 +417,15 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertEqual(ctx.settings["enabled"], False)
         self.assertIn(("enabled", False), ctx.set_config_calls)
 
-        # Disabled plugin passes transform text unchanged
-        self.assertEqual(
-            ctx.hooks["transform_reasoning_display"](text="Raw text", phase="delta"),
-            "Raw text",
+        # Disabled plugin ignores reasoning deltas
+        ctx.hooks["on_stream_delta"](
+            session_id="sess-cmd",
+            turn_id="t2",
+            kind="reasoning",
+            delta="Should be ignored while disabled.",
         )
+        ctx.hooks["on_stream_end"](session_id="sess-cmd", turn_id="t2")
+        self.assertEqual(len(self.server.requests), 1)
 
         on_out = cmd("on")
         self.assertIn("enabled", on_out)
@@ -413,6 +435,7 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertIn("'uk'", lang_out)
         self.assertEqual(ctx.settings["target_language"], "uk")
         self.assertIn(("target_language", "uk"), ctx.set_config_calls)
+        self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
 
         self.assertIn("Usage:", cmd("lang"))
         self.assertIn("Usage:", cmd("unknown-subcommand"))

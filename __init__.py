@@ -11,10 +11,8 @@ import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
-# Ensure the plugin directory itself is importable when Hermes loads __init__.py
-# via importlib.util.spec_from_file_location without adding the folder to sys.path.
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
@@ -55,37 +53,10 @@ except ImportError:  # pragma: no cover - fallback for standalone unit tests
 
 
 class _PluginRuntime:
-    """Holds the active pipeline and tracks streams claimed by display transform."""
+    """Holds the active translation pipeline for the plugin lifecycle."""
 
     def __init__(self, pipeline: ReasoningPipeline) -> None:
         self.pipeline = pipeline
-        self._lock = threading.Lock()
-        self._claimed_display_streams: set[StreamKey] = set()
-
-    def claim_display_stream(self, key: StreamKey) -> None:
-        with self._lock:
-            self._claimed_display_streams.add(key)
-
-    def is_display_claimed(self, key: StreamKey) -> bool:
-        with self._lock:
-            return key in self._claimed_display_streams
-
-    def pop_display_claimed(self, key: StreamKey) -> bool:
-        with self._lock:
-            if key in self._claimed_display_streams:
-                self._claimed_display_streams.remove(key)
-                return True
-            return False
-
-    def clear_session_claims(self, home_key: str, session_id: str) -> None:
-        with self._lock:
-            stale = [
-                k
-                for k in self._claimed_display_streams
-                if k[0] == home_key and k[1] == session_id
-            ]
-            for k in stale:
-                self._claimed_display_streams.discard(k)
 
 
 _RUNTIME_SLOT: SingletonSlot[_PluginRuntime] = SingletonSlot()
@@ -113,7 +84,7 @@ def _format_status(runtime: _PluginRuntime) -> str:
     state_label = "on" if s.enabled else "off"
     return (
         f"thinking-to: {state_label} | mode={s.mode} | target_language={s.target_language} "
-        f"| model={s.model}\n"
+        f"| translator_model={s.translator_model}\n"
         f"stats: translated={stats['translated_chunks']} skipped={stats['skipped_chunks']} "
         f"fallback={stats['fallback_chunks']} errors={stats['error_count']} "
         f"avg_latency_ms={stats['avg_latency_ms']} active_streams={stats['active_streams']}"
@@ -146,24 +117,37 @@ def _safe_set_config(ctx: Any, key: str, value: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register ``thinking-to`` hooks, command, and unload lifecycle with Hermes."""
+    """Register ``thinking-to`` auxiliary task, hooks, command, and unload lifecycle."""
     settings = load_settings(ctx)
+    llm_client = getattr(ctx, "llm", None)
+
+    if hasattr(ctx, "register_auxiliary_task"):
+        ctx.register_auxiliary_task(
+            "thinking_to",
+            display_name="Thinking-To Translator",
+            description="Translates LLM internal reasoning streams into the target language.",
+            defaults={
+                "model": settings.translator_model,
+                "reasoning_effort": settings.reasoning_effort,
+                "timeout": settings.timeout_s,
+                "extra_body": {"reasoning": {"enabled": False}},
+            },
+        )
 
     def _get_runtime() -> _PluginRuntime:
-        return _RUNTIME_SLOT.get(lambda: _PluginRuntime(ReasoningPipeline(settings)))
+        return _RUNTIME_SLOT.get(
+            lambda: _PluginRuntime(ReasoningPipeline(settings, llm_client=llm_client))
+        )
 
     runtime = _get_runtime()
-    runtime.pipeline.update_settings(settings)
+    runtime.pipeline.update_settings(settings, llm_client=llm_client)
 
     def on_stream_start(**kwargs: Any) -> None:
         rt = _get_runtime()
         cfg = rt.pipeline.settings
-        if not cfg.enabled or cfg.mode == "display_transform":
+        if not cfg.enabled:
             return
-        coords = _extract_stream_coords(kwargs)
-        if cfg.mode == "auto" and rt.is_display_claimed(coords):
-            return
-        home_key, session_id, stream_id = coords
+        home_key, session_id, stream_id = _extract_stream_coords(kwargs)
         rt.pipeline.start_stream(session_id, stream_id, hermes_home_key=home_key)
 
     def on_stream_delta(**kwargs: Any) -> None:
@@ -174,12 +158,9 @@ def register(ctx: Any) -> None:
             return
         rt = _get_runtime()
         cfg = rt.pipeline.settings
-        if not cfg.enabled or cfg.mode == "display_transform":
+        if not cfg.enabled:
             return
-        coords = _extract_stream_coords(kwargs)
-        if cfg.mode == "auto" and rt.is_display_claimed(coords):
-            return
-        home_key, session_id, stream_id = coords
+        home_key, session_id, stream_id = _extract_stream_coords(kwargs)
         rt.pipeline.push_delta(
             delta,
             session_id=session_id,
@@ -190,54 +171,16 @@ def register(ctx: Any) -> None:
     def on_stream_end(**kwargs: Any) -> None:
         rt = _get_runtime()
         cfg = rt.pipeline.settings
-        if cfg.mode == "display_transform":
-            return
-        coords = _extract_stream_coords(kwargs)
-        if cfg.mode == "auto" and rt.pop_display_claimed(coords):
-            return
         if not cfg.enabled:
             return
-        home_key, session_id, stream_id = coords
+        home_key, session_id, stream_id = _extract_stream_coords(kwargs)
         rt.pipeline.end_stream(session_id, stream_id, hermes_home_key=home_key, wait=True)
 
     def on_session_end(**kwargs: Any) -> None:
         rt = _get_runtime()
         home_key = str(kwargs.get("hermes_home_key") or get_hermes_home_key() or "default")
         session_id = str(kwargs.get("session_id") or "default")
-        rt.clear_session_claims(home_key, session_id)
         rt.pipeline.end_session(session_id, hermes_home_key=home_key, wait=True)
-
-    def transform_reasoning_display(**kwargs: Any) -> str:
-        raw_text = kwargs.get("text")
-        if raw_text is None:
-            raw_text = kwargs.get("delta", "")
-        text = str(raw_text) if raw_text is not None else ""
-        phase = str(kwargs.get("phase") or kwargs.get("event") or "delta")
-        if phase not in ("delta", "flush"):
-            phase = "delta"
-
-        rt = _get_runtime()
-        cfg = rt.pipeline.settings
-        if not cfg.enabled or cfg.mode == "observer":
-            return "" if phase == "flush" else text
-
-        coords = _extract_stream_coords(kwargs)
-        if cfg.mode == "auto":
-            rt.claim_display_stream(coords)
-
-        home_key, session_id, stream_id = coords
-        try:
-            return rt.pipeline.transform_delta(
-                text,
-                session_id=session_id,
-                stream_id=stream_id,
-                hermes_home_key=home_key,
-                phase=phase,
-                model=str(kwargs.get("model") or ""),
-                provider=str(kwargs.get("provider") or ""),
-            )
-        except Exception:
-            return "" if phase == "flush" else text
 
     def handle_command(raw_args: str = "", **_kwargs: Any) -> str:
         rt = _get_runtime()
@@ -283,7 +226,6 @@ def register(ctx: Any) -> None:
     ctx.register_hook("on_stream_delta", on_stream_delta)
     ctx.register_hook("on_stream_end", on_stream_end)
     ctx.register_hook("on_session_end", on_session_end)
-    ctx.register_hook("transform_reasoning_display", transform_reasoning_display)
 
     ctx.register_command(
         "thinking-to",

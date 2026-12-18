@@ -60,9 +60,9 @@ def _make_settings(**overrides) -> PluginSettings:
     defaults = dict(
         enabled=True,
         target_language="ru",
-        mode="auto",
+        mode="observer",
         provider_base_url="http://127.0.0.1:9999/v1",
-        model="openai/gpt-oss-120b",
+        translator_model="openai/gpt-oss-120b",
         buffer_min_chars=30,
         buffer_max_chars=120,
         flush_idle_ms=0,
@@ -363,6 +363,42 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 rows = store.get_last(5, session_id="s-auto-idle")
                 self.assertEqual(len(rows), 1)
                 self.assertTrue(rows[0].translated_text.startswith("RU:"))
+            finally:
+                pipeline.shutdown()
+
+    def test_pipeline_uses_llm_client_when_base_url_empty(self) -> None:
+        calls: list[dict[str, object]] = []
+
+        class _FakeLlm:
+            def complete(self, messages, **kwargs):
+                calls.append({"messages": messages, **kwargs})
+                return types.SimpleNamespace(
+                    text=f"[RU] {messages[1]['content']}",
+                    model="openai/gpt-oss-120b",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(provider_base_url="", buffer_min_chars=20, buffer_max_chars=200),
+                llm_client=_FakeLlm(),
+                store=store,
+            )
+            try:
+                pipeline.push_delta(
+                    "Checking ctx.llm routing inside ReasoningPipeline.",
+                    session_id="s-llm",
+                    stream_id="1",
+                )
+                pipeline.end_stream("s-llm", "1")
+
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["task"], "thinking_to")
+                self.assertNotIn("model", calls[0])
+                self.assertNotIn("provider", calls[0])
+                rows = store.get_last(5, session_id="s-llm")
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0].translated_text.startswith("[RU] "))
             finally:
                 pipeline.shutdown()
 

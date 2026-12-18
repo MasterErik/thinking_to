@@ -17,7 +17,6 @@ provides_hooks:
   - on_stream_delta
   - on_stream_end
   - on_session_end
-  - transform_reasoning_display
 
 config_schema:
   enabled:
@@ -30,13 +29,13 @@ config_schema:
     description: "Target language code or name for translated reasoning (e.g. ru, uk, de)."
   mode:
     type: string
-    default: "auto"
-    description: "Integration mode: auto, observer, or display_transform."
+    default: "observer"
+    description: "Integration mode: observer (external plugin using on_stream_* hooks)."
   provider_base_url:
     type: string
     default: ""
-    description: "OpenAI-compatible base URL for the translator model (empty falls back to auxiliary config)."
-  model:
+    description: "Optional OpenAI-compatible base URL for direct HTTP requests (empty uses Hermes ctx.llm auxiliary task 'thinking_to')."
+  translator_model:
     type: string
     default: "openai/gpt-oss-120b"
     description: "Translator model identifier (e.g. openai/gpt-oss-120b)."

@@ -6,10 +6,12 @@ import json
 import threading
 import time
 import unittest
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 
 from thinking_to.translator import (
+    DEFAULT_AUXILIARY_TASK,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_TEMPERATURE,
     DEFAULT_TIMEOUT_S,
@@ -440,6 +442,118 @@ class TestTranslatorHttpMock(unittest.TestCase):
         )
         with self.assertRaises(TranslatorError):
             t_strict.translate("Network error strict test.")
+
+
+@dataclass
+class _FakeLlmCompleteResult:
+    text: str
+    provider: str = "custom:current"
+    model: str = "openai/gpt-oss-120b"
+
+
+class _FakeLlmClient:
+    def __init__(self, handler: Callable[[list[dict[str, Any]], dict[str, Any]], Any]) -> None:
+        self._handler = handler
+        self.calls: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
+
+    def complete(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+        self.calls.append((messages, kwargs))
+        return self._handler(messages, kwargs)
+
+
+class TestTranslatorPluginLlm(unittest.TestCase):
+    def test_uses_ctx_llm_when_base_url_is_empty(self) -> None:
+        client = _FakeLlmClient(
+            lambda msgs, _kw: _FakeLlmCompleteResult(
+                text=f"[RU] {msgs[1]['content']}",
+                model="aux-resolved-model",
+            )
+        )
+        translator = Translator(
+            TranslatorConfig(
+                base_url="",
+                model="openai/gpt-oss-120b",
+                target_language="ru",
+                timeout_s=4.5,
+                llm_client=client,
+            )
+        )
+        res = translator.translate("Inspecting `plugin_llm.py` now.")
+        self.assertFalse(res.fallback)
+        self.assertFalse(res.skipped)
+        self.assertIsNone(res.error)
+        self.assertEqual(res.text, "[RU] Inspecting `plugin_llm.py` now.")
+        self.assertEqual(res.model, "aux-resolved-model")
+
+        self.assertEqual(len(client.calls), 1)
+        messages, kwargs = client.calls[0]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[1], {"role": "user", "content": "Inspecting `plugin_llm.py` now."})
+        self.assertEqual(kwargs["task"], DEFAULT_AUXILIARY_TASK)
+        self.assertEqual(kwargs["temperature"], 0.1)
+        self.assertEqual(kwargs["timeout"], 4.5)
+        self.assertNotIn("model", kwargs)
+        self.assertNotIn("provider", kwargs)
+
+    def test_explicit_base_url_takes_precedence_over_ctx_llm(self) -> None:
+        client = _FakeLlmClient(
+            lambda _msgs, _kw: _FakeLlmCompleteResult(text="SHOULD NOT BE CALLED")
+        )
+        state = _MockServerState()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            translator = Translator(
+                base_url=f"http://{host}:{port}/v1",
+                model="deepseek-flash",
+                llm_client=client,
+            )
+            res = translator.translate("Checking explicit HTTP precedence.")
+            self.assertFalse(res.fallback)
+            self.assertEqual(len(state.requests), 1)
+            self.assertEqual(len(client.calls), 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_ctx_llm_fail_open_and_strict(self) -> None:
+        def failing(_msgs: list[dict[str, Any]], _kw: dict[str, Any]) -> Any:
+            raise RuntimeError("auxiliary provider unreachable")
+
+        t_open = Translator(
+            base_url="",
+            model="openai/gpt-oss-120b",
+            llm_client=_FakeLlmClient(failing),
+            preserve_original_on_error=True,
+        )
+        original = "Testing ctx.llm fail-open recovery."
+        res = t_open.translate(original)
+        self.assertTrue(res.fallback)
+        self.assertEqual(res.text, original)
+        self.assertIn("auxiliary provider unreachable", res.error or "")
+
+        t_empty = Translator(
+            base_url="",
+            model="openai/gpt-oss-120b",
+            llm_client=_FakeLlmClient(lambda _m, _k: _FakeLlmCompleteResult(text="   ")),
+            preserve_original_on_error=True,
+        )
+        res_empty = t_empty.translate(original)
+        self.assertTrue(res_empty.fallback)
+        self.assertEqual(res_empty.text, original)
+
+        t_strict = Translator(
+            base_url="",
+            model="openai/gpt-oss-120b",
+            llm_client=_FakeLlmClient(failing),
+            preserve_original_on_error=False,
+        )
+        with self.assertRaises(TranslatorError):
+            t_strict.translate(original)
 
 
 if __name__ == "__main__":

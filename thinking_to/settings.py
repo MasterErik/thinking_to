@@ -13,8 +13,8 @@ from typing import Any, Callable, Mapping, Optional
 
 DEFAULT_ENABLED = True
 DEFAULT_TARGET_LANGUAGE = "ru"
-DEFAULT_MODE = "auto"
-DEFAULT_MODEL = "openai/gpt-oss-120b"
+DEFAULT_MODE = "observer"
+DEFAULT_TRANSLATOR_MODEL = "openai/gpt-oss-120b"
 DEFAULT_SKIP_RATIO = 0.35
 DEFAULT_BUFFER_MIN_CHARS = 120
 DEFAULT_BUFFER_MAX_CHARS = 450
@@ -25,7 +25,7 @@ DEFAULT_KEEP_HISTORY_COUNT = 50
 DEFAULT_WRITE_LIVE_LOG = False
 DEFAULT_REASONING_EFFORT = "none"
 
-VALID_MODES = frozenset({"auto", "display_transform", "observer"})
+VALID_MODES = frozenset({"observer"})
 _AUXILIARY_TASK_ORDER = (
     "thinking_to",
     "translation",
@@ -44,7 +44,7 @@ class PluginSettings:
     target_language: str = DEFAULT_TARGET_LANGUAGE
     mode: str = DEFAULT_MODE
     provider_base_url: str = ""
-    model: str = DEFAULT_MODEL
+    translator_model: str = DEFAULT_TRANSLATOR_MODEL
     api_key_env: str = ""
     skip_if_target_script_ratio: float = DEFAULT_SKIP_RATIO
     buffer_min_chars: int = DEFAULT_BUFFER_MIN_CHARS
@@ -192,7 +192,7 @@ def _extract_auxiliary_fallback(hermes_config: Mapping[str, Any]) -> dict[str, A
         if base_url := _as_str(active_block.get("base_url")):
             resolved["provider_base_url"] = base_url
         if model := _as_str(active_block.get("model")):
-            resolved["model"] = model
+            resolved["translator_model"] = model
         if api_key_env := _as_str(active_block.get("api_key_env")):
             resolved["api_key_env"] = api_key_env
         if api_key := _as_str(active_block.get("api_key")):
@@ -211,14 +211,14 @@ def _extract_auxiliary_fallback(hermes_config: Mapping[str, Any]) -> dict[str, A
                 resolved["provider_base_url"] = base_url
                 break
 
-    if "model" not in resolved:
+    if "translator_model" not in resolved:
         for block in blocks:
             if model := _as_str(block.get("model")):
-                resolved["model"] = model
+                resolved["translator_model"] = model
                 break
-        if "model" not in resolved:
+        if "translator_model" not in resolved:
             if or_model := _as_str(aux.get("openrouter_model")):
-                resolved["model"] = or_model
+                resolved["translator_model"] = or_model
 
     if "api_key_env" not in resolved:
         for block in blocks:
@@ -267,8 +267,12 @@ def load_settings(
     raw_base_url = _as_str(_raw_get("provider_base_url"))
     provider_base_url = raw_base_url or _as_str(aux_fallback.get("provider_base_url"))
 
-    raw_model = _as_str(_raw_get("model"))
-    model = raw_model or _as_str(aux_fallback.get("model")) or DEFAULT_MODEL
+    raw_model = _as_str(_raw_get("translator_model"))
+    translator_model = (
+        raw_model
+        or _as_str(aux_fallback.get("translator_model"))
+        or DEFAULT_TRANSLATOR_MODEL
+    )
 
     raw_api_key_env = _as_str(_raw_get("api_key_env"))
     api_key_env = raw_api_key_env or _as_str(aux_fallback.get("api_key_env"))
@@ -310,7 +314,7 @@ def load_settings(
         target_language=raw_lang,
         mode=mode,
         provider_base_url=provider_base_url,
-        model=model,
+        translator_model=translator_model,
         api_key_env=api_key_env,
         skip_if_target_script_ratio=_as_float(
             _raw_get("skip_if_target_script_ratio"), DEFAULT_SKIP_RATIO, minimum=0.0
@@ -338,12 +342,12 @@ __all__ = [
     "DEFAULT_FLUSH_IDLE_MS",
     "DEFAULT_KEEP_HISTORY_COUNT",
     "DEFAULT_MODE",
-    "DEFAULT_MODEL",
     "DEFAULT_PRESERVE_ORIGINAL_ON_ERROR",
     "DEFAULT_REASONING_EFFORT",
     "DEFAULT_SKIP_RATIO",
     "DEFAULT_TARGET_LANGUAGE",
     "DEFAULT_TIMEOUT_S",
+    "DEFAULT_TRANSLATOR_MODEL",
     "DEFAULT_WRITE_LIVE_LOG",
     "PluginSettings",
     "VALID_MODES",

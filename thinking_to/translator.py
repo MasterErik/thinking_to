@@ -23,6 +23,7 @@ DEFAULT_TARGET_LANGUAGE = "ru"
 DEFAULT_TIMEOUT_S = 6.0
 DEFAULT_TEMPERATURE = 0.1
 DEFAULT_REASONING_EFFORT = "none"
+DEFAULT_AUXILIARY_TASK = "thinking_to"
 
 
 class TranslatorError(RuntimeError):
@@ -49,8 +50,8 @@ class TranslatorConfig:
     never reads environment variables directly.
     """
 
-    base_url: str
-    model: str
+    base_url: str = ""
+    model: str = ""
     api_key: str = ""
     target_language: str = DEFAULT_TARGET_LANGUAGE
     timeout_s: float = DEFAULT_TIMEOUT_S
@@ -60,6 +61,8 @@ class TranslatorConfig:
     system_prompt: Optional[str] = None
     extra_headers: Optional[dict[str, str]] = None
     extra_params: Optional[dict[str, Any]] = None
+    llm_client: Optional[Any] = None
+    auxiliary_task: str = DEFAULT_AUXILIARY_TASK
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,8 +190,33 @@ def _format_url_error(exc: urllib.error.URLError) -> str:
     return f"Network error: {reason_text}"
 
 
+def _extract_llm_client_result(result: Any, default_model: str) -> tuple[str, str]:
+    """Extract ``(translated_text, model)`` from a ``ctx.llm.complete`` response."""
+    if isinstance(result, str):
+        text = result
+        used_model = default_model
+    elif isinstance(result, Mapping):
+        raw_text = result.get("text")
+        if not isinstance(raw_text, str):
+            raise ValueError("Plugin LLM mapping response missing string 'text'")
+        text = raw_text
+        used_model = str(result.get("model") or default_model)
+    elif hasattr(result, "text"):
+        raw_text = getattr(result, "text")
+        if not isinstance(raw_text, str):
+            raise ValueError("Plugin LLM response missing string 'text'")
+        text = raw_text
+        used_model = str(getattr(result, "model", None) or default_model)
+    else:
+        raise ValueError(f"Unsupported plugin LLM response type: {type(result).__name__}")
+
+    if not text.strip():
+        raise ValueError("Response translation content is empty")
+    return text, used_model
+
+
 class Translator:
-    """Direct OpenAI-compatible HTTP client for translating reasoning chunks."""
+    """Direct HTTP or Hermes ``ctx.llm`` client for translating reasoning chunks."""
 
     def __init__(
         self,
@@ -205,6 +233,8 @@ class Translator:
         system_prompt: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
         extra_params: Optional[dict[str, Any]] = None,
+        llm_client: Optional[Any] = None,
+        auxiliary_task: str = DEFAULT_AUXILIARY_TASK,
     ) -> None:
         if config is None:
             config = TranslatorConfig(
@@ -219,8 +249,23 @@ class Translator:
                 system_prompt=system_prompt,
                 extra_headers=extra_headers,
                 extra_params=extra_params,
+                llm_client=llm_client,
+                auxiliary_task=auxiliary_task,
             )
         self.config = config
+
+    def _build_messages(
+        self,
+        text: str,
+        *,
+        target_language: Optional[str] = None,
+    ) -> list[dict[str, str]]:
+        lang = (target_language or self.config.target_language or DEFAULT_TARGET_LANGUAGE).strip()
+        prompt = self.config.system_prompt or build_system_prompt(lang)
+        return [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": text},
+        ]
 
     def build_payload(
         self,
@@ -229,15 +274,9 @@ class Translator:
         target_language: Optional[str] = None,
     ) -> dict[str, Any]:
         """Build the OpenAI-compatible chat completions request body."""
-        lang = (target_language or self.config.target_language or DEFAULT_TARGET_LANGUAGE).strip()
-        prompt = self.config.system_prompt or build_system_prompt(lang)
-
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": text},
-            ],
+            "messages": self._build_messages(text, target_language=target_language),
             "temperature": self.config.temperature,
             "stream": False,
         }
@@ -257,7 +296,12 @@ class Translator:
         *,
         target_language: Optional[str] = None,
     ) -> TranslationResult:
-        """Translate a reasoning fragment synchronously via HTTP POST.
+        """Translate a reasoning fragment synchronously via HTTP POST or ``ctx.llm``.
+
+        When ``base_url`` is configured, sends a direct OpenAI-compatible HTTP
+        request. When ``base_url`` is empty and ``llm_client`` provides
+        ``.complete(...)``, routes through the plugin's registered auxiliary task
+        so no ``allow_*_override`` flags are needed.
 
         On error, returns a fail-open :class:`TranslationResult` with
         ``fallback=True`` and ``text == original_text`` when
@@ -281,6 +325,68 @@ class Translator:
             )
 
         started = time.perf_counter()
+        if (self.config.base_url or "").strip():
+            return self._translate_via_http(text, lang, started)
+
+        if self.config.llm_client is not None and hasattr(self.config.llm_client, "complete"):
+            return self._translate_via_llm_client(text, lang, started)
+
+        return self._translate_via_http(text, lang, started)
+
+    def _translate_via_llm_client(
+        self,
+        text: str,
+        lang: str,
+        started: float,
+    ) -> TranslationResult:
+        try:
+            if self.config.timeout_s <= 0:
+                raise ValueError(f"timeout_s must be positive, got {self.config.timeout_s}")
+
+            messages = self._build_messages(text, target_language=lang)
+            task = (self.config.auxiliary_task or DEFAULT_AUXILIARY_TASK).strip() or DEFAULT_AUXILIARY_TASK
+            raw_result = self.config.llm_client.complete(
+                messages,
+                task=task,
+                temperature=self.config.temperature,
+                timeout=self.config.timeout_s,
+            )
+            translated, used_model = _extract_llm_client_result(raw_result, self.config.model)
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            return TranslationResult(
+                text=translated,
+                original_text=text,
+                fallback=False,
+                latency_ms=latency_ms,
+                error=None,
+                model=used_model,
+                target_language=lang,
+                skipped=False,
+            )
+        except TranslatorError as exc:
+            return self._handle_error(
+                text,
+                lang,
+                started,
+                str(exc),
+                status_code=exc.status_code,
+                cause=exc.cause or exc,
+            )
+        except Exception as exc:
+            return self._handle_error(
+                text,
+                lang,
+                started,
+                f"Plugin LLM error: {exc}",
+                cause=exc,
+            )
+
+    def _translate_via_http(
+        self,
+        text: str,
+        lang: str,
+        started: float,
+    ) -> TranslationResult:
         try:
             endpoint = normalize_chat_completions_url(self.config.base_url)
             if not (self.config.model or "").strip():
@@ -395,6 +501,7 @@ class Translator:
 
 
 __all__ = [
+    "DEFAULT_AUXILIARY_TASK",
     "DEFAULT_REASONING_EFFORT",
     "DEFAULT_TARGET_LANGUAGE",
     "DEFAULT_TEMPERATURE",

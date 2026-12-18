@@ -12,9 +12,10 @@ from typing import Any
 from unittest.mock import patch
 
 from thinking_to.settings import (
-    DEFAULT_MODEL,
+    DEFAULT_MODE,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_TIMEOUT_S,
+    DEFAULT_TRANSLATOR_MODEL,
     PluginSettings,
     load_settings,
 )
@@ -24,21 +25,27 @@ from thinking_to.store import ThoughtRecord, ThoughtStore
 class _FakeCtx:
     def __init__(self, config: dict[str, Any]) -> None:
         self._config = dict(config)
+        self.get_config_keys: list[str] = []
 
     def get_config(self, key: str, default: Any = None) -> Any:
+        self.get_config_keys.append(key)
         return self._config.get(key, default)
 
 
 class TestPluginSettings(unittest.TestCase):
     def test_defaults_include_gpt_oss_120b(self) -> None:
-        settings = load_settings(hermes_config={})
+        ctx = _FakeCtx({})
+        settings = load_settings(ctx, hermes_config={})
         self.assertIsInstance(settings, PluginSettings)
         self.assertTrue(settings.enabled)
         self.assertEqual(settings.target_language, "ru")
-        self.assertEqual(settings.mode, "auto")
+        self.assertEqual(settings.mode, "observer")
+        self.assertEqual(DEFAULT_MODE, "observer")
         self.assertEqual(settings.provider_base_url, "")
-        self.assertEqual(settings.model, "openai/gpt-oss-120b")
-        self.assertEqual(DEFAULT_MODEL, "openai/gpt-oss-120b")
+        self.assertEqual(settings.translator_model, "openai/gpt-oss-120b")
+        self.assertEqual(DEFAULT_TRANSLATOR_MODEL, "openai/gpt-oss-120b")
+        self.assertNotIn("model", ctx.get_config_keys)
+        self.assertIn("translator_model", ctx.get_config_keys)
         self.assertEqual(settings.api_key_env, "")
         self.assertEqual(settings.skip_if_target_script_ratio, 0.35)
         self.assertEqual(settings.buffer_min_chars, 120)
@@ -58,9 +65,9 @@ class TestPluginSettings(unittest.TestCase):
             {
                 "enabled": False,
                 "target_language": "uk",
-                "mode": "display_transform",
+                "mode": "observer",
                 "provider_base_url": "https://openrouter.ai/api/v1",
-                "model": "deepseek/deepseek-chat",
+                "translator_model": "deepseek/deepseek-chat",
                 "api_key_env": "OPENROUTER_API_KEY",
                 "skip_if_target_script_ratio": 0.45,
                 "buffer_min_chars": 80,
@@ -80,11 +87,12 @@ class TestPluginSettings(unittest.TestCase):
             secret_getter=lambda name, default=None: secrets.get(name, default),
         )
 
+        self.assertNotIn("model", ctx.get_config_keys)
         self.assertFalse(settings.enabled)
         self.assertEqual(settings.target_language, "uk")
-        self.assertEqual(settings.mode, "display_transform")
+        self.assertEqual(settings.mode, "observer")
         self.assertEqual(settings.provider_base_url, "https://openrouter.ai/api/v1")
-        self.assertEqual(settings.model, "deepseek/deepseek-chat")
+        self.assertEqual(settings.translator_model, "deepseek/deepseek-chat")
         self.assertEqual(settings.api_key_env, "OPENROUTER_API_KEY")
         self.assertEqual(settings.api_key, "sk-secret-from-scope")
         self.assertNotIn("sk-secret-from-scope", repr(settings))
@@ -122,7 +130,7 @@ class TestPluginSettings(unittest.TestCase):
             }
         }
         settings = load_settings(_FakeCtx({}), hermes_config=hermes_cfg)
-        self.assertEqual(settings.model, "openai/gpt-oss-120b")
+        self.assertEqual(settings.translator_model, "openai/gpt-oss-120b")
         self.assertEqual(settings.provider_base_url, "")
         self.assertEqual(settings.timeout_s, 6.0)
         self.assertEqual(settings.reasoning_effort, "none")
@@ -140,7 +148,7 @@ class TestPluginSettings(unittest.TestCase):
                 }
             }
         }
-        # Plugin leaves provider_base_url, model, api_key_env, timeout_s, reasoning_effort empty
+        # Plugin leaves provider_base_url, translator_model, api_key_env, timeout_s, reasoning_effort empty
         ctx_empty = _FakeCtx({})
         settings_fallback = load_settings(
             ctx_empty,
@@ -148,23 +156,24 @@ class TestPluginSettings(unittest.TestCase):
             secret_getter=lambda name, default=None: "aux-secret" if name == "AUX_KEY_ENV" else default,
         )
         self.assertEqual(settings_fallback.provider_base_url, "http://127.0.0.1:8080/v1")
-        self.assertEqual(settings_fallback.model, "aux-fast-model")
+        self.assertEqual(settings_fallback.translator_model, "aux-fast-model")
         self.assertEqual(settings_fallback.api_key_env, "AUX_KEY_ENV")
         self.assertEqual(settings_fallback.api_key, "aux-secret")
         self.assertEqual(settings_fallback.timeout_s, 9.5)
         self.assertEqual(settings_fallback.reasoning_effort, "minimal")
 
-        # Plugin overrides model and timeout_s, inherits provider_base_url from auxiliary
+        # Plugin overrides translator_model and timeout_s, inherits provider_base_url from auxiliary
         ctx_partial = _FakeCtx(
             {
-                "model": "openai/gpt-oss-120b",
+                "translator_model": "openai/gpt-oss-120b",
                 "timeout_s": 5.0,
                 "reasoning_effort": "none",
             }
         )
         settings_partial = load_settings(ctx_partial, hermes_config=hermes_cfg)
+        self.assertNotIn("model", ctx_partial.get_config_keys)
         self.assertEqual(settings_partial.provider_base_url, "http://127.0.0.1:8080/v1")
-        self.assertEqual(settings_partial.model, "openai/gpt-oss-120b")
+        self.assertEqual(settings_partial.translator_model, "openai/gpt-oss-120b")
         self.assertEqual(settings_partial.timeout_s, 5.0)
         self.assertEqual(settings_partial.reasoning_effort, "none")
 
@@ -180,17 +189,18 @@ class TestPluginSettings(unittest.TestCase):
         self.assertEqual(settings.api_key, "")
 
     def test_invalid_mode_and_buffer_bounds_are_normalized(self) -> None:
-        ctx = _FakeCtx(
-            {
-                "mode": "invalid_mode",
-                "buffer_min_chars": 200,
-                "buffer_max_chars": 100,
-            }
-        )
-        settings = load_settings(ctx, hermes_config={})
-        self.assertEqual(settings.mode, "auto")
-        self.assertEqual(settings.buffer_min_chars, 200)
-        self.assertEqual(settings.buffer_max_chars, 200)
+        for bad_mode in ("invalid_mode", "auto", "display_transform"):
+            ctx = _FakeCtx(
+                {
+                    "mode": bad_mode,
+                    "buffer_min_chars": 200,
+                    "buffer_max_chars": 100,
+                }
+            )
+            settings = load_settings(ctx, hermes_config={})
+            self.assertEqual(settings.mode, "observer")
+            self.assertEqual(settings.buffer_min_chars, 200)
+            self.assertEqual(settings.buffer_max_chars, 200)
 
 
 class TestThoughtStore(unittest.TestCase):

@@ -17,6 +17,7 @@ from thinking_to.translator import TranslationResult, Translator, TranslatorConf
 
 StreamKey = tuple[str, str, str]  # (hermes_home_key, session_id, stream_id)
 DEFAULT_STREAM_TTL_S: float = 1800.0
+_UNSET = object()
 
 
 def _default_clock_ms() -> float:
@@ -84,6 +85,7 @@ class ReasoningPipeline:
         settings: Optional[PluginSettings] = None,
         *,
         translator: Optional[Any] = None,
+        llm_client: Optional[Any] = None,
         store: Optional[ThoughtStore] = None,
         home_key_provider: Optional[Callable[[], str]] = None,
         clock_ms: Optional[Callable[[], float]] = None,
@@ -95,11 +97,12 @@ class ReasoningPipeline:
             raise ValueError("ttl_s must be > 0")
 
         self._settings = settings or PluginSettings()
+        self._llm_client = llm_client
         self._external_translator = translator is not None
         self._translator = (
             translator
             if translator is not None
-            else self._build_translator(self._settings)
+            else self._build_translator(self._settings, llm_client=self._llm_client)
         )
         self._owns_store = store is None
         self._store = (
@@ -139,16 +142,21 @@ class ReasoningPipeline:
         return self._store
 
     @staticmethod
-    def _build_translator(settings: PluginSettings) -> Translator:
+    def _build_translator(
+        settings: PluginSettings,
+        *,
+        llm_client: Optional[Any] = None,
+    ) -> Translator:
         return Translator(
             TranslatorConfig(
                 base_url=settings.provider_base_url,
-                model=settings.model,
+                model=settings.translator_model,
                 api_key=settings.api_key,
                 target_language=settings.target_language,
                 timeout_s=settings.timeout_s,
                 reasoning_effort=settings.reasoning_effort or None,
                 preserve_original_on_error=settings.preserve_original_on_error,
+                llm_client=llm_client,
             )
         )
 
@@ -252,7 +260,7 @@ class ReasoningPipeline:
                 fallback=False,
                 latency_ms=0.0,
                 error=None,
-                model=cfg.model,
+                model=cfg.translator_model,
                 target_language=cfg.target_language,
                 skipped=True,
             )
@@ -274,7 +282,7 @@ class ReasoningPipeline:
                     fallback=True,
                     latency_ms=0.0,
                     error=str(exc),
-                    model=cfg.model,
+                    model=cfg.translator_model,
                     target_language=cfg.target_language,
                     skipped=False,
                 )
@@ -295,7 +303,7 @@ class ReasoningPipeline:
                 stream_id=stream_id,
                 hermes_home_key=home_key,
                 target_language=cfg.target_language,
-                model=result.model or cfg.model,
+                model=result.model or cfg.translator_model,
                 original_len=len(chunk),
                 fallback=result.fallback,
                 latency_ms=result.latency_ms,
@@ -634,28 +642,38 @@ class ReasoningPipeline:
     def update_settings(
         self,
         settings: Optional[PluginSettings] = None,
+        *,
+        llm_client: Any = _UNSET,
         **kwargs: Any,
     ) -> PluginSettings:
         """Update runtime settings (and rebuild default translator/store options)."""
+        if llm_client is not _UNSET:
+            self._llm_client = llm_client
+
         if settings is not None:
             new_settings = settings
         elif kwargs:
             new_settings = replace(self._settings, **kwargs)
         else:
-            return self._settings
+            new_settings = self._settings
 
         self._settings = new_settings
         self._store.keep_history_count = max(0, int(new_settings.keep_history_count))
         self._store.write_live_log = bool(new_settings.write_live_log)
 
         if not self._external_translator:
-            self._translator = self._build_translator(new_settings)
+            self._translator = self._build_translator(
+                new_settings,
+                llm_client=self._llm_client,
+            )
         elif isinstance(self._translator, Translator):
             self._translator.config.target_language = new_settings.target_language
             self._translator.config.timeout_s = new_settings.timeout_s
             self._translator.config.preserve_original_on_error = (
                 new_settings.preserve_original_on_error
             )
+            if llm_client is not _UNSET:
+                self._translator.config.llm_client = self._llm_client
 
         return self._settings
 
