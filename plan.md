@@ -64,10 +64,13 @@ C:\Java\go\thinking_to\
 │   ├── pipeline.py                 # координация per-session буферов, очередей, flush и TTL
 │   └── store.py                    # SQLite-история последних переведённых мыслей + live-лог
 └── tests/
+    ├── __init__.py
     ├── test_lang_detect.py         # кириллица / смешанный код / латиница
     ├── test_chunker.py             # разрез по границам предложений, таймаут-flush, code fences
     ├── test_translator.py          # мок HTTP-сервера, промпт, сохранение путей/идентификаторов
-    └── test_pipeline.py            # потоковая сборка, A->B->A изоляция сессий, fail-open при ошибке API
+    ├── test_settings_store.py      # загрузка настроек, auxiliary fallback, SQLite-история и live.log
+    ├── test_pipeline.py            # потоковая сборка, A->B->A изоляция сессий, fail-open при ошибке API
+    └── test_plugin.py              # register(ctx), хуки Варианта A/B, dedup в auto, /thinking-to и unload
 ```
 
 ---
@@ -84,8 +87,9 @@ C:\Java\go\thinking_to\
   - `target_language` (`string`, default `"ru"`)
   - `mode` (`string`, default `"auto"` — `"display_transform" | "observer" | "auto"`)
   - `provider_base_url` (`string`, default `""` — если пусто, пытается взять маршрут из `auxiliary` в `config.yaml` или OpenAI-compat URL)
-  - `model` (`string`, default `""` — например `deepseek-flash` / `gemini-4-hydrogen`)
+  - `model` (`string`, default `"openai/gpt-oss-120b"` — или другая быстрая модель, напр. `deepseek-flash`)
   - `api_key_env` (`string`, default `""` — имя env-переменной для секрета через `agent.secret_scope.get_secret`, никогда не сам ключ в конфиге)
+  - `reasoning_effort` (`string`, default `"none"` — отключение reasoning у модели-переводчика для защиты от рекурсии)
   - `skip_if_target_script_ratio` (`number`, default `0.35` — порог доли символов целевого алфавита для пропуска перевода без вызова LLM)
   - `buffer_min_chars` (`integer`, default `120`)
   - `buffer_max_chars` (`integer`, default `450`)
