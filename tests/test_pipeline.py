@@ -281,34 +281,88 @@ class TestReasoningPipelineObserver(unittest.TestCase):
 
     def test_idle_flush_and_ttl_eviction(self) -> None:
         clock = _FakeClock(initial_ms=1000.0)
-        translator = _StubTranslator(
-            lambda text, lang: TranslationResult(
+        worker_gate = threading.Event()
+        delivered = threading.Event()
+
+        def gated_spawner(target, *, name: str, daemon: bool = True) -> threading.Thread:
+            def runner() -> None:
+                worker_gate.wait(timeout=2.0)
+                target()
+
+            t = threading.Thread(target=runner, name=name, daemon=daemon)
+            t.start()
+            return t
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            delivered.set()
+            return TranslationResult(
                 text="RU:" + text,
                 original_text=text,
                 latency_ms=3.0,
                 target_language=lang,
             )
-        )
+
         with tempfile.TemporaryDirectory() as tmp:
             store = _make_store(tmp)
             pipeline = ReasoningPipeline(
                 _make_settings(buffer_min_chars=120, buffer_max_chars=450, flush_idle_ms=500),
-                translator=translator,
+                translator=_StubTranslator(handle),
                 store=store,
                 clock_ms=clock,
                 ttl_s=2.0,
+                thread_spawner=gated_spawner,
             )
             try:
-                pipeline.push_delta("Partial reasoning text without punctuation", session_id="s-idle", stream_id="1")
+                pipeline.push_delta(
+                    "Partial reasoning text without punctuation",
+                    session_id="s-idle",
+                    stream_id="1",
+                )
                 self.assertEqual(pipeline.flush_idle_streams(now_ms=1300.0), 0)
                 clock.advance(600.0)
                 self.assertEqual(pipeline.flush_idle_streams(), 1)
+
+                worker_gate.set()
+                self.assertTrue(delivered.wait(timeout=1.0))
 
                 # Advance beyond TTL (2000ms) -> stream should be evicted automatically
                 clock.advance(2500.0)
                 evicted = pipeline.evict_expired()
                 self.assertEqual(evicted, 1)
                 self.assertEqual(pipeline.get_stats()["active_streams"], 0)
+            finally:
+                worker_gate.set()
+                pipeline.shutdown()
+
+    def test_worker_auto_idle_flush_delivers_tail(self) -> None:
+        delivered = threading.Event()
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            delivered.set()
+            return TranslationResult(
+                text="RU:" + text,
+                original_text=text,
+                latency_ms=2.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(buffer_min_chars=120, buffer_max_chars=450, flush_idle_ms=40),
+                translator=_StubTranslator(handle),
+                store=store,
+            )
+            try:
+                pipeline.push_delta(
+                    "Short English reasoning fragment waiting on idle timer",
+                    session_id="s-auto-idle",
+                    stream_id="1",
+                )
+                self.assertTrue(delivered.wait(timeout=1.5))
+                rows = store.get_last(5, session_id="s-auto-idle")
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0].translated_text.startswith("RU:"))
             finally:
                 pipeline.shutdown()
 
