@@ -1,0 +1,339 @@
+"""SQLite history and optional live-log persistence for ``thinking-to``.
+
+Uses ``plugins.plugin_storage`` (``plugin_db`` / ``plugin_data_dir``) and
+``hermes_constants.hermes_home_key`` from the Hermes Public Plugin API, while
+allowing injectable connections/directories for isolated unit tests.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+PLUGIN_NAME = "thinking-to"
+DEFAULT_KEEP_HISTORY_COUNT = 50
+LIVE_LOG_FILENAME = "live.log"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS thoughts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    hermes_home_key TEXT NOT NULL,
+    target_language TEXT NOT NULL,
+    model TEXT NOT NULL,
+    original_len INTEGER NOT NULL,
+    translated_text TEXT NOT NULL,
+    fallback INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL NOT NULL DEFAULT 0.0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thoughts_created_at
+    ON thoughts (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_thoughts_session_created
+    ON thoughts (session_id, created_at DESC, id DESC);
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class ThoughtRecord:
+    """One stored translated reasoning entry."""
+
+    id: int
+    session_id: str
+    stream_id: str
+    hermes_home_key: str
+    target_language: str
+    model: str
+    original_len: int
+    translated_text: str
+    fallback: bool
+    latency_ms: float
+    created_at: float
+
+
+def _default_home_key() -> str:
+    try:
+        from hermes_constants import hermes_home_key
+
+        key = hermes_home_key()
+        return str(key) if key else "default"
+    except Exception:
+        return "default"
+
+
+def _default_plugin_db() -> sqlite3.Connection:
+    from plugins.plugin_storage import plugin_db
+
+    return plugin_db(PLUGIN_NAME)
+
+
+def _default_plugin_data_dir() -> Path:
+    from plugins.plugin_storage import plugin_data_dir
+
+    return plugin_data_dir(PLUGIN_NAME)
+
+
+class ThoughtStore:
+    """Thread-safe SQLite thought history and ``live.log`` writer."""
+
+    def __init__(
+        self,
+        *,
+        keep_history_count: int = DEFAULT_KEEP_HISTORY_COUNT,
+        write_live_log: bool = False,
+        db_conn: Optional[sqlite3.Connection] = None,
+        data_dir: Optional[Path | str] = None,
+        db_factory: Optional[Callable[[], sqlite3.Connection]] = None,
+        data_dir_provider: Optional[Callable[[], Path]] = None,
+        home_key_provider: Optional[Callable[[], str]] = None,
+    ) -> None:
+        self.keep_history_count = max(0, int(keep_history_count))
+        self.write_live_log = bool(write_live_log)
+
+        self._external_conn = db_conn
+        self._data_dir = Path(data_dir) if data_dir is not None else None
+        self._db_factory = db_factory
+        self._data_dir_provider = data_dir_provider
+        self._home_key_provider = home_key_provider or _default_home_key
+
+        self._lock = threading.RLock()
+        self._owned_conns: dict[str, sqlite3.Connection] = {}
+        self._initialized_conn_ids: set[int] = set()
+
+    def _resolve_home_key(self, explicit: Optional[str] = None) -> str:
+        if explicit is not None:
+            return str(explicit)
+        return self._home_key_provider()
+
+    def _get_connection(self, home_key: str) -> sqlite3.Connection:
+        if self._external_conn is not None:
+            conn = self._external_conn
+        elif home_key in self._owned_conns:
+            conn = self._owned_conns[home_key]
+        else:
+            if self._db_factory is not None:
+                conn = self._db_factory()
+            elif self._data_dir is not None:
+                self._data_dir.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(
+                    str(self._data_dir / "data.db"),
+                    check_same_thread=False,
+                )
+            else:
+                conn = _default_plugin_db()
+            self._owned_conns[home_key] = conn
+
+        conn_id = id(conn)
+        if conn_id not in self._initialized_conn_ids:
+            conn.executescript(_SCHEMA_SQL)
+            conn.commit()
+            self._initialized_conn_ids.add(conn_id)
+        return conn
+
+    def _resolve_data_dir(self) -> Path:
+        if self._data_dir is not None:
+            path = self._data_dir
+        elif self._data_dir_provider is not None:
+            path = Path(self._data_dir_provider())
+        else:
+            path = _default_plugin_data_dir()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def record_thought(
+        self,
+        translated_text: str,
+        *,
+        session_id: str = "",
+        stream_id: str = "",
+        hermes_home_key: Optional[str] = None,
+        target_language: str = "ru",
+        model: str = "",
+        original_len: Optional[int] = None,
+        fallback: bool = False,
+        latency_ms: float = 0.0,
+        created_at: Optional[float] = None,
+        keep_history_count: Optional[int] = None,
+    ) -> ThoughtRecord:
+        """Persist a translated thought entry and prune rows beyond ``keep_history_count``."""
+        resolved_home_key = self._resolve_home_key(hermes_home_key)
+        ts = float(time.time() if created_at is None else created_at)
+        orig_len = len(translated_text) if original_len is None else int(original_len)
+        keep_n = (
+            self.keep_history_count
+            if keep_history_count is None
+            else max(0, int(keep_history_count))
+        )
+        fallback_int = 1 if fallback else 0
+        latency = float(latency_ms)
+
+        with self._lock:
+            conn = self._get_connection(resolved_home_key)
+            cur = conn.execute(
+                """
+                INSERT INTO thoughts (
+                    session_id, stream_id, hermes_home_key, target_language,
+                    model, original_len, translated_text, fallback, latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    stream_id,
+                    resolved_home_key,
+                    target_language,
+                    model,
+                    orig_len,
+                    translated_text,
+                    fallback_int,
+                    latency,
+                    ts,
+                ),
+            )
+            row_id = int(cur.lastrowid or 0)
+
+            if keep_n == 0:
+                conn.execute("DELETE FROM thoughts")
+            else:
+                conn.execute(
+                    """
+                    DELETE FROM thoughts
+                    WHERE id NOT IN (
+                        SELECT id FROM thoughts ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (keep_n,),
+                )
+            conn.commit()
+
+        return ThoughtRecord(
+            id=row_id,
+            session_id=session_id,
+            stream_id=stream_id,
+            hermes_home_key=resolved_home_key,
+            target_language=target_language,
+            model=model,
+            original_len=orig_len,
+            translated_text=translated_text,
+            fallback=bool(fallback),
+            latency_ms=latency,
+            created_at=ts,
+        )
+
+    def get_last(
+        self,
+        limit: int = 5,
+        session_id: Optional[str] = None,
+        *,
+        hermes_home_key: Optional[str] = None,
+    ) -> list[ThoughtRecord]:
+        """Return up to ``limit`` most recent stored thoughts (newest first)."""
+        lim = int(limit)
+        if lim <= 0:
+            return []
+
+        resolved_home_key = self._resolve_home_key(hermes_home_key)
+        with self._lock:
+            conn = self._get_connection(resolved_home_key)
+            if session_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, stream_id, hermes_home_key, target_language,
+                           model, original_len, translated_text, fallback, latency_ms, created_at
+                    FROM thoughts
+                    WHERE session_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (session_id, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, stream_id, hermes_home_key, target_language,
+                           model, original_len, translated_text, fallback, latency_ms, created_at
+                    FROM thoughts
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+
+        return [
+            ThoughtRecord(
+                id=int(row[0]),
+                session_id=str(row[1]),
+                stream_id=str(row[2]),
+                hermes_home_key=str(row[3]),
+                target_language=str(row[4]),
+                model=str(row[5]),
+                original_len=int(row[6]),
+                translated_text=str(row[7]),
+                fallback=bool(row[8]),
+                latency_ms=float(row[9]),
+                created_at=float(row[10]),
+            )
+            for row in rows
+        ]
+
+    def append_live_log(
+        self,
+        text: str,
+        *,
+        session_id: str = "",
+        stream_id: str = "",
+        write_live_log: Optional[bool] = None,
+        target_language: str = "",
+        fallback: bool = False,
+    ) -> Optional[Path]:
+        """Append translated reasoning text to ``live.log`` when enabled."""
+        enabled = self.write_live_log if write_live_log is None else bool(write_live_log)
+        if not enabled or not text:
+            return None
+
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        meta_parts = [ts]
+        if session_id:
+            meta_parts.append(f"session={session_id}")
+        if stream_id:
+            meta_parts.append(f"stream={stream_id}")
+        if target_language:
+            meta_parts.append(f"lang={target_language}")
+        if fallback:
+            meta_parts.append("fallback=true")
+        header = " ".join(meta_parts)
+
+        body = text if text.endswith("\n") else f"{text}\n"
+        entry = f"[{header}] {body}"
+
+        with self._lock:
+            log_path = self._resolve_data_dir() / LIVE_LOG_FILENAME
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(entry)
+                fh.flush()
+            return log_path
+
+    def close(self) -> None:
+        """Close SQLite connections opened by this store instance."""
+        with self._lock:
+            for conn in self._owned_conns.values():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._initialized_conn_ids.discard(id(conn))
+            self._owned_conns.clear()
+
+
+__all__ = [
+    "DEFAULT_KEEP_HISTORY_COUNT",
+    "LIVE_LOG_FILENAME",
+    "PLUGIN_NAME",
+    "ThoughtRecord",
+    "ThoughtStore",
+]
