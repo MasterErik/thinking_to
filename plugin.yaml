@@ -1,0 +1,82 @@
+manifest_version: 2
+name: thinking-to
+version: "0.1.0"
+description: "Real-time translation of LLM internal reasoning streams into a target language while keeping original provider history and signatures untouched."
+kind: standalone
+license: MIT
+tags:
+  - reasoning
+  - thinking
+  - translation
+  - streaming
+
+python_dependencies: []
+
+provides_hooks:
+  - on_stream_start
+  - on_stream_delta
+  - on_stream_end
+  - on_session_end
+  - transform_reasoning_display
+
+config_schema:
+  enabled:
+    type: boolean
+    default: true
+    description: "Enable or disable reasoning stream translation."
+  target_language:
+    type: string
+    default: "ru"
+    description: "Target language code or name for translated reasoning (e.g. ru, uk, de)."
+  mode:
+    type: string
+    default: "auto"
+    description: "Integration mode: auto, observer, or display_transform."
+  provider_base_url:
+    type: string
+    default: ""
+    description: "OpenAI-compatible base URL for the translator model (empty falls back to auxiliary config)."
+  model:
+    type: string
+    default: "openai/gpt-oss-120b"
+    description: "Translator model identifier (e.g. openai/gpt-oss-120b)."
+  api_key_env:
+    type: string
+    default: ""
+    description: "Name of the secret/env variable resolved via agent.secret_scope.get_secret (never store raw keys here)."
+  reasoning_effort:
+    type: string
+    default: "none"
+    description: "Reasoning effort sent to the translator model ('none' disables reasoning to prevent recursion)."
+  skip_if_target_script_ratio:
+    type: number
+    default: 0.35
+    description: "Skip translation when non-code text already meets this target-script letter ratio."
+  buffer_min_chars:
+    type: integer
+    default: 120
+    description: "Minimum buffered characters before emitting at a sentence or paragraph boundary."
+  buffer_max_chars:
+    type: integer
+    default: 450
+    description: "Maximum buffered characters before forcing a split."
+  flush_idle_ms:
+    type: integer
+    default: 700
+    description: "Idle timeout in milliseconds before flushing an incomplete reasoning buffer."
+  timeout_s:
+    type: number
+    default: 6.0
+    description: "HTTP request timeout in seconds for the translator model."
+  preserve_original_on_error:
+    type: boolean
+    default: true
+    description: "Fail-open: emit original text if the translator request fails or times out."
+  keep_history_count:
+    type: integer
+    default: 50
+    description: "Maximum number of translated reasoning entries retained in SQLite history."
+  write_live_log:
+    type: boolean
+    default: false
+    description: "Also append translated reasoning chunks to <hermes_home>/plugin-data/thinking-to/live.log."
