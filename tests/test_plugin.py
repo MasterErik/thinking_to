@@ -150,6 +150,8 @@ class _MockTranslatorServer:
                     return
 
                 user_text = body["messages"][1]["content"]
+                if user_text.startswith("<text>\n") and user_text.endswith("\n</text>"):
+                    user_text = user_text[len("<text>\n") : -len("\n</text>")]
                 translated = f"[RU] {user_text}"
                 resp = json.dumps(
                     {

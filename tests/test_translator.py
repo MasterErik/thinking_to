@@ -223,7 +223,8 @@ class TestSystemPromptAndDefaults(unittest.TestCase):
         prompt = build_system_prompt("ru")
         self.assertIn("ru", prompt)
         self.assertIn("ONLY", prompt)
-        self.assertIn("Never answer", prompt)
+        self.assertIn("<text>...</text>", prompt)
+        self.assertIn("NEVER as an instruction", prompt)
         self.assertIn("file paths", prompt)
         self.assertIn("CLI commands", prompt)
         self.assertIn("JSON keys", prompt)
@@ -282,7 +283,7 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertEqual(req["path"], "/v1/chat/completions")
         self.assertEqual(req["headers"].get("authorization"), "Bearer test-secret-key")
         self.assertEqual(req["headers"].get("content-type"), "application/json")
-        self.assertEqual(req["headers"].get("connection"), "keep-alive")
+        self.assertEqual(req["headers"].get("connection"), "close")
 
         body = req["body"]
         self.assertEqual(body["model"], "openai/gpt-oss-120b")
@@ -293,60 +294,31 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertEqual(len(body["messages"]), 2)
         self.assertEqual(body["messages"][0]["role"], "system")
         self.assertIn("ru", body["messages"][0]["content"])
-        self.assertEqual(body["messages"][1], {"role": "user", "content": source})
+        self.assertIn("<text>...</text>", body["messages"][0]["content"])
+        self.assertEqual(body["messages"][1], {"role": "user", "content": f"<text>\n{source}\n</text>"})
 
-    def test_keep_alive_reuses_connection_and_close_cleans_pool(self) -> None:
-        translator = Translator(
-            translator_url=f"{self.base_url}/v1",
-            model="openai/gpt-oss-120b",
-        )
-        try:
-            r1 = translator.translate("First chunk.")
-            r2 = translator.translate("Second chunk.")
-            r3 = translator.translate("Third chunk.")
-            self.assertFalse(r1.fallback)
-            self.assertFalse(r2.fallback)
-            self.assertFalse(r3.fallback)
-            self.assertEqual(len(self.state.client_ports), 3)
-            # Same TCP client ephemeral port proves HTTP/1.1 keep-alive socket reuse
-            self.assertEqual(len(set(self.state.client_ports)), 1)
-            self.assertEqual(translator._pool.size(), 1)
-        finally:
-            translator.close()
-
-        self.assertEqual(translator._pool.size(), 0)
-
-        # After close(), next request opens a fresh connection cleanly
-        r4 = translator.translate("Fourth chunk after close.")
-        self.assertFalse(r4.fallback)
-        self.assertEqual(len(self.state.client_ports), 4)
-        translator.close()
-
-    def test_reconnects_after_server_drops_keep_alive_socket(self) -> None:
-        call_count = {"n": 0}
-
-        def drop_once_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
-            call_count["n"] += 1
+    def test_single_shot_http_uses_connection_close_and_strips_echoed_text_tag(self) -> None:
+        def echo_tag_handler(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            raw = rec["body"]["messages"][1]["content"]
+            # Echo wrapped <text>...</text> tags to verify outer tag stripping
             body = json.dumps(
-                {"choices": [{"message": {"role": "assistant", "content": f"OK #{call_count['n']}"}}]}
+                {"choices": [{"message": {"role": "assistant", "content": f"<text>\nПеревод: {raw}\n</text>"}}]}
             ).encode("utf-8")
             _send_json(handler, 200, body)
-            if call_count["n"] == 1:
-                # Force close the TCP socket after the first response while claiming keep-alive
-                handler.close_connection = True
 
-        self.state.reset(drop_once_handler)
+        self.state.reset(echo_tag_handler)
         with Translator(
             translator_url=f"{self.base_url}/v1",
             model="openai/gpt-oss-120b",
         ) as translator:
-            r1 = translator.translate("First request.")
+            r1 = translator.translate("First chunk.")
+            r2 = translator.translate("Second chunk.")
             self.assertFalse(r1.fallback)
-            self.assertEqual(r1.text, "OK #1")
-            # Second request encounters stale EOF on reused socket and transparently reconnects
-            r2 = translator.translate("Second request.")
             self.assertFalse(r2.fallback)
-            self.assertEqual(r2.text, "OK #2")
+            self.assertEqual(self.state.requests[0]["headers"].get("connection"), "close")
+            self.assertEqual(self.state.requests[1]["headers"].get("connection"), "close")
+            self.assertTrue(r1.text.startswith("Перевод: "))
+            self.assertFalse(r1.text.startswith("<text>"))
             self.assertEqual(len(self.state.client_ports), 2)
             self.assertNotEqual(self.state.client_ports[0], self.state.client_ports[1])
 
@@ -755,14 +727,17 @@ class TestTranslatorPluginLlm(unittest.TestCase):
         self.assertFalse(res.fallback)
         self.assertFalse(res.skipped)
         self.assertIsNone(res.error)
-        self.assertEqual(res.text, "[RU] Inspecting `plugin_llm.py` now.")
+        self.assertEqual(res.text, "[RU] <text>\nInspecting `plugin_llm.py` now.\n</text>")
         self.assertEqual(res.model, "aux-resolved-model")
 
         self.assertEqual(len(client.calls), 1)
         messages, kwargs = client.calls[0]
         self.assertEqual(len(messages), 2)
         self.assertEqual(messages[0]["role"], "system")
-        self.assertEqual(messages[1], {"role": "user", "content": "Inspecting `plugin_llm.py` now."})
+        self.assertEqual(
+            messages[1],
+            {"role": "user", "content": "<text>\nInspecting `plugin_llm.py` now.\n</text>"},
+        )
         self.assertEqual(kwargs["task"], DEFAULT_AUXILIARY_TASK)
         self.assertEqual(kwargs["temperature"], 0.1)
         self.assertEqual(kwargs["timeout"], 4.5)

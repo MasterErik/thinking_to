@@ -7,8 +7,15 @@ Translates LLM internal reasoning streams (`kind="reasoning"`) into your target 
 ## Install
 
 ```bash
-hermes plugins install C:\Java\go\thinking_to
-hermes plugins validate C:\Java\go\thinking_to
+hermes plugins install MasterErik/thinking_to
+hermes plugins enable thinking-to
+```
+
+Or copy/link the directory into `~/.hermes/plugins/thinking-to` (or `$HERMES_HOME/plugins/thinking-to`) and run:
+
+```bash
+hermes plugins validate .
+hermes plugins enable thinking-to
 ```
 
 ## Configure (`~/.hermes/config.yaml`)
@@ -37,7 +44,7 @@ display:
 - `translator_url` is required; there is no fallback to `auxiliary.*`. If missing, the plugin warns and skips translation until set.
 - `reasoning_effort: "none"` is sent by default and automatically stripped if the endpoint rejects it with HTTP 400 (cached per endpoint/model).
 - Paths ending in `/chat/completions` are kept as-is; versioned paths (`/v2`, `/api/paas/v4`, etc.) get `/chat/completions` appended; empty/`/` paths get `/v1/chat/completions`.
-- Requests use a direct HTTP/1.1 keep-alive connection and fail-open to original text on errors.
+- Requests use single-shot HTTP POST with `<text>...</text>` source delimiters and fail-open to original text on errors.
 
 ## Commands
 
@@ -62,10 +69,10 @@ Get-Content "$env:USERPROFILE\.hermes\plugin-data\thinking-to\live.log" -Wait -T
 
 ## Docs & Tests
 
-Architecture, hook flow, and review notes: [docs/README.md](docs/README.md).
+Architecture and invariants: [docs/architecture.md](docs/architecture.md).
 
 ```bash
 uv run --with pytest python -m pytest -q
-hermes plugins validate C:\Java\go\thinking_to --json
-hermes plugins doctor C:\Java\go\thinking_to --ci
+hermes plugins validate . --json
+hermes plugins doctor . --ci
 ```
