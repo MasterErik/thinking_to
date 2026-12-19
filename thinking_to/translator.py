@@ -2,20 +2,20 @@
 
 Pure Python 3.11+ standard library implementation with zero external dependencies
 so it works identically under both ``in_process`` and ``host`` plugin isolation.
-Calls the translator LLM directly over HTTP without ``AIAgent`` or
-``reasoning_callback`` and disables reasoning on the translator request to avoid
-recursion.
+Calls the translator LLM directly over HTTP keep-alive (per-thread
+``http.client`` pool) without ``AIAgent`` or ``reasoning_callback`` and disables
+reasoning on the translator request to avoid recursion.
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
+import threading
 import time
-import urllib.error
-import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -23,7 +23,35 @@ DEFAULT_TARGET_LANGUAGE = "ru"
 DEFAULT_TIMEOUT_S = 6.0
 DEFAULT_TEMPERATURE = 0.1
 DEFAULT_REASONING_EFFORT = "none"
+DEFAULT_REASONING_DISABLED_MODE = "auto"
 DEFAULT_AUXILIARY_TASK = "thinking_to"
+
+_VERSIONED_PATH_RE = re.compile(
+    r"(?:/v\d+(?:(?:alpha|beta)/openai)?|/api/paas/v\d+)$"
+)
+_REASONING_WORD_RE = re.compile(r"(?<![a-z_])reasoning(?![a-z_])")
+
+_RETRYABLE_STALE_EXC = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    EOFError,
+)
+
+_GENERIC_UNKNOWN_PARAM_HINTS = (
+    "unknown parameter",
+    "unrecognized request argument",
+    "unrecognized parameter",
+    "extra inputs are not permitted",
+    "extra fields not permitted",
+    "additional properties",
+)
+
+_PoolKey = tuple[int, str, str, int]  # (thread_id, scheme, host, port)
 
 
 class TranslatorError(RuntimeError):
@@ -50,13 +78,15 @@ class TranslatorConfig:
     never reads environment variables directly.
     """
 
-    base_url: str = ""
+    translator_url: str = ""
     model: str = ""
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     target_language: str = DEFAULT_TARGET_LANGUAGE
     timeout_s: float = DEFAULT_TIMEOUT_S
     temperature: float = DEFAULT_TEMPERATURE
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT
+    extra_body: Optional[dict[str, Any]] = None
+    reasoning_disabled_mode: str = DEFAULT_REASONING_DISABLED_MODE
     preserve_original_on_error: bool = True
     system_prompt: Optional[str] = None
     extra_headers: Optional[dict[str, str]] = None
@@ -79,27 +109,104 @@ class TranslationResult:
     skipped: bool = False
 
 
-def normalize_chat_completions_url(base_url: str) -> str:
-    """Normalize an OpenAI-compatible ``base_url`` to ``.../chat/completions``.
+def _safe_close(conn: Optional[http.client.HTTPConnection]) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
 
-    Handles trailing slashes and whether ``/v1`` (or ``/chat/completions``) is
-    already present in the base URL path.
+
+class _ConnectionPool:
+    """Thread-isolated HTTP/HTTPS keep-alive connection pool with global ``close_all``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conns: dict[_PoolKey, http.client.HTTPConnection] = {}
+
+    @staticmethod
+    def _make_conn(
+        scheme: str,
+        host: str,
+        port: int,
+        timeout_s: float,
+    ) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout_s)
+        return http.client.HTTPConnection(host, port, timeout=timeout_s)
+
+    def acquire(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout_s: float,
+    ) -> tuple[_PoolKey, http.client.HTTPConnection, bool]:
+        key: _PoolKey = (threading.get_ident(), scheme, host, port)
+        with self._lock:
+            conn = self._conns.pop(key, None)
+        if conn is not None:
+            conn.timeout = timeout_s
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout_s)
+                except OSError:
+                    _safe_close(conn)
+                    return key, self._make_conn(scheme, host, port, timeout_s), False
+            return key, conn, True
+        return key, self._make_conn(scheme, host, port, timeout_s), False
+
+    def release(self, key: _PoolKey, conn: http.client.HTTPConnection) -> None:
+        with self._lock:
+            old = self._conns.get(key)
+            self._conns[key] = conn
+        if old is not None and old is not conn:
+            _safe_close(old)
+
+    def close_all(self) -> None:
+        with self._lock:
+            conns = list(self._conns.values())
+            self._conns.clear()
+        for conn in conns:
+            _safe_close(conn)
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._conns)
+
+
+def normalize_chat_completions_url(translator_url: str) -> str:
+    """Normalize an OpenAI-compatible ``translator_url`` to ``.../chat/completions``.
+
+    Rules:
+    - Empty or invalid HTTP(S) URLs raise ``ValueError``.
+    - If path already ends with ``/chat/completions``, keep it.
+    - If path ends with ``/v<N>``, ``/v<N>beta/openai``, ``/v<N>alpha/openai``,
+      or ``/api/paas/v<N>``, append ``/chat/completions``.
+    - If path is empty or ``/``, append ``/v1/chat/completions``.
+    - Otherwise preserve the explicit path and append ``/chat/completions``.
     """
-    raw = (base_url or "").strip()
+    raw = (translator_url or "").strip()
     if not raw:
-        raise ValueError("base_url must not be empty")
+        raise ValueError(
+            "translator_url must not be empty; set "
+            "plugins.entries.thinking-to.settings.translator_url in config.yaml"
+        )
 
     parts = urlsplit(raw)
-    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
-        raise ValueError(f"Invalid HTTP(S) base_url: {raw!r}")
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc or not parts.hostname:
+        raise ValueError(f"Invalid HTTP(S) translator_url: {raw!r}")
 
     path = parts.path.rstrip("/")
     if path.endswith("/chat/completions"):
         final_path = path
-    elif path.endswith("/v1") or path.endswith("/v1beta/openai"):
+    elif not path:
+        final_path = "/v1/chat/completions"
+    elif _VERSIONED_PATH_RE.search(path):
         final_path = f"{path}/chat/completions"
     else:
-        final_path = f"{path}/v1/chat/completions" if path else "/v1/chat/completions"
+        final_path = f"{path}/chat/completions"
 
     return urlunsplit((parts.scheme, parts.netloc, final_path, parts.query, ""))
 
@@ -160,34 +267,53 @@ def _extract_content_text(data: Any) -> str:
     return content
 
 
-def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
-    """Best-effort short snippet of an HTTP error body without failing."""
-    try:
-        raw = exc.read(512)
-        if not raw:
-            return ""
-        text = raw.decode("utf-8", errors="replace").strip()
-        if len(text) > 200:
-            text = text[:200] + "..."
-        return text
-    except Exception:
+def _format_error_detail(raw_bytes: bytes) -> str:
+    """Best-effort short snippet of an HTTP error body."""
+    if not raw_bytes:
         return ""
-    finally:
-        try:
-            exc.close()
-        except Exception:
-            pass
+    text = raw_bytes[:512].decode("utf-8", errors="replace").strip()
+    if len(text) > 200:
+        text = text[:200] + "..."
+    return text
 
 
-def _format_url_error(exc: urllib.error.URLError) -> str:
-    """Format a URLError clearly, highlighting timeouts."""
-    reason = exc.reason
-    if isinstance(reason, (TimeoutError, socket.timeout)):
-        return f"Request timed out: {reason}"
-    reason_text = str(reason)
-    if "timed out" in reason_text.lower():
-        return f"Request timed out: {reason_text}"
-    return f"Network error: {reason_text}"
+def _strip_rejected_reasoning_params(
+    payload: dict[str, Any],
+    error_detail: str,
+    added_reasoning_keys: set[str],
+) -> Optional[dict[str, Any]]:
+    """Return a copy of ``payload`` with rejected reasoning parameters removed, or ``None``."""
+    if not added_reasoning_keys:
+        return None
+    lower = (error_detail or "").lower()
+    if not lower:
+        return None
+
+    mentions_effort = "reasoning_effort" in lower
+    mentions_reasoning = bool(_REASONING_WORD_RE.search(lower))
+    mentions_extra_body = "extra_body" in lower
+    mentions_thinking = "thinking" in lower
+
+    keys_to_drop: set[str] = set()
+    if mentions_effort and "reasoning_effort" in added_reasoning_keys:
+        keys_to_drop.add("reasoning_effort")
+    if mentions_reasoning and "reasoning" in added_reasoning_keys:
+        keys_to_drop.add("reasoning")
+    if mentions_thinking and "thinking" in added_reasoning_keys:
+        keys_to_drop.add("thinking")
+    if mentions_extra_body:
+        keys_to_drop.update(added_reasoning_keys)
+
+    if not keys_to_drop:
+        if any(hint in lower for hint in _GENERIC_UNKNOWN_PARAM_HINTS):
+            keys_to_drop.update(added_reasoning_keys)
+        else:
+            return None
+
+    retried = {k: v for k, v in payload.items() if k not in keys_to_drop}
+    if len(retried) == len(payload):
+        return None
+    return retried
 
 
 def _extract_llm_client_result(result: Any, default_model: str) -> tuple[str, str]:
@@ -216,19 +342,21 @@ def _extract_llm_client_result(result: Any, default_model: str) -> tuple[str, st
 
 
 class Translator:
-    """Direct HTTP or Hermes ``ctx.llm`` client for translating reasoning chunks."""
+    """Direct HTTP keep-alive (or optional ``ctx.llm``) client for reasoning chunks."""
 
     def __init__(
         self,
         config: Optional[TranslatorConfig] = None,
         *,
-        base_url: str = "",
+        translator_url: str = "",
         model: str = "",
         api_key: str = "",
         target_language: str = DEFAULT_TARGET_LANGUAGE,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         temperature: float = DEFAULT_TEMPERATURE,
         reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
+        extra_body: Optional[dict[str, Any]] = None,
+        reasoning_disabled_mode: str = DEFAULT_REASONING_DISABLED_MODE,
         preserve_original_on_error: bool = True,
         system_prompt: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
@@ -238,13 +366,15 @@ class Translator:
     ) -> None:
         if config is None:
             config = TranslatorConfig(
-                base_url=base_url,
+                translator_url=translator_url,
                 model=model,
                 api_key=api_key,
                 target_language=target_language,
                 timeout_s=timeout_s,
                 temperature=temperature,
                 reasoning_effort=reasoning_effort,
+                extra_body=extra_body,
+                reasoning_disabled_mode=reasoning_disabled_mode,
                 preserve_original_on_error=preserve_original_on_error,
                 system_prompt=system_prompt,
                 extra_headers=extra_headers,
@@ -253,6 +383,17 @@ class Translator:
                 auxiliary_task=auxiliary_task,
             )
         self.config = config
+        self._pool = _ConnectionPool()
+
+    def close(self) -> None:
+        """Close all pooled HTTP(S) keep-alive connections across all threads."""
+        self._pool.close_all()
+
+    def __enter__(self) -> Translator:
+        return self
+
+    def __exit__(self, *_exc_info: Any) -> None:
+        self.close()
 
     def _build_messages(
         self,
@@ -267,6 +408,68 @@ class Translator:
             {"role": "user", "content": text},
         ]
 
+    def _build_payload_with_meta(
+        self,
+        text: str,
+        *,
+        target_language: Optional[str] = None,
+    ) -> tuple[dict[str, Any], set[str]]:
+        payload: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": self._build_messages(text, target_language=target_language),
+            "temperature": self.config.temperature,
+            "stream": False,
+        }
+        added_reasoning_keys: set[str] = set()
+
+        mode = (
+            self.config.reasoning_disabled_mode or DEFAULT_REASONING_DISABLED_MODE
+        ).strip().lower()
+        effort = (
+            self.config.reasoning_effort.strip()
+            if isinstance(self.config.reasoning_effort, str) and self.config.reasoning_effort.strip()
+            else ""
+        )
+
+        include_effort = False
+        include_default_reasoning_body = False
+        if mode == "off":
+            pass
+        elif mode == "effort":
+            include_effort = bool(effort)
+        elif mode == "extra_body":
+            include_default_reasoning_body = True
+        elif mode == "both":
+            include_effort = bool(effort)
+            include_default_reasoning_body = True
+        else:  # "auto"
+            if effort:
+                include_effort = True
+                if effort.lower() in ("none", "disabled"):
+                    include_default_reasoning_body = True
+
+        if include_effort and effort:
+            payload["reasoning_effort"] = effort
+            added_reasoning_keys.add("reasoning_effort")
+
+        if include_default_reasoning_body:
+            payload["reasoning"] = {"enabled": False}
+            added_reasoning_keys.add("reasoning")
+
+        if self.config.extra_body:
+            for key, value in self.config.extra_body.items():
+                if key not in ("messages", "stream"):
+                    payload[key] = value
+                    if key in ("reasoning", "reasoning_effort", "thinking"):
+                        added_reasoning_keys.add(key)
+
+        if self.config.extra_params:
+            for key, value in self.config.extra_params.items():
+                if key not in ("messages", "stream"):
+                    payload[key] = value
+
+        return payload, added_reasoning_keys
+
     def build_payload(
         self,
         text: str,
@@ -274,20 +477,7 @@ class Translator:
         target_language: Optional[str] = None,
     ) -> dict[str, Any]:
         """Build the OpenAI-compatible chat completions request body."""
-        payload: dict[str, Any] = {
-            "model": self.config.model,
-            "messages": self._build_messages(text, target_language=target_language),
-            "temperature": self.config.temperature,
-            "stream": False,
-        }
-        if self.config.reasoning_effort:
-            payload["reasoning_effort"] = self.config.reasoning_effort
-
-        if self.config.extra_params:
-            for key, value in self.config.extra_params.items():
-                if key not in ("messages", "stream"):
-                    payload[key] = value
-
+        payload, _ = self._build_payload_with_meta(text, target_language=target_language)
         return payload
 
     def translate(
@@ -296,12 +486,13 @@ class Translator:
         *,
         target_language: Optional[str] = None,
     ) -> TranslationResult:
-        """Translate a reasoning fragment synchronously via HTTP POST or ``ctx.llm``.
+        """Translate a reasoning fragment synchronously via HTTP keep-alive or ``ctx.llm``.
 
-        When ``base_url`` is configured, sends a direct OpenAI-compatible HTTP
-        request. When ``base_url`` is empty and ``llm_client`` provides
-        ``.complete(...)``, routes through the plugin's registered auxiliary task
-        so no ``allow_*_override`` flags are needed.
+        When ``translator_url`` is configured, sends a direct OpenAI-compatible
+        HTTP request with keep-alive pooling. When ``translator_url`` is empty
+        and an explicit ``llm_client`` provides ``.complete(...)``, routes
+        through it. Otherwise fails with a clear error asking to set
+        ``translator_url``.
 
         On error, returns a fail-open :class:`TranslationResult` with
         ``fallback=True`` and ``text == original_text`` when
@@ -325,7 +516,7 @@ class Translator:
             )
 
         started = time.perf_counter()
-        if (self.config.base_url or "").strip():
+        if (self.config.translator_url or "").strip():
             return self._translate_via_http(text, lang, started)
 
         if self.config.llm_client is not None and hasattr(self.config.llm_client, "complete"):
@@ -381,6 +572,79 @@ class Translator:
                 cause=exc,
             )
 
+    def _build_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
+        api_key = (self.config.api_key or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if self.config.extra_headers:
+            for hk, hv in self.config.extra_headers.items():
+                if hk.lower() != "authorization" or not api_key:
+                    headers[hk] = hv
+        return headers
+
+    def _send_http_post(
+        self,
+        endpoint: str,
+        body: bytes,
+        headers: dict[str, str],
+        timeout_s: float,
+    ) -> tuple[int, str, bytes]:
+        parts = urlsplit(endpoint)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        if not host:
+            raise ValueError(f"Invalid HTTP(S) translator_url: {endpoint!r}")
+        port = parts.port or (443 if scheme == "https" else 80)
+        target = parts.path or "/"
+        if parts.query:
+            target = f"{target}?{parts.query}"
+
+        last_exc: Optional[BaseException] = None
+        for attempt in range(2):
+            key, conn, reused = self._pool.acquire(scheme, host, port, timeout_s)
+            keep_conn = False
+            try:
+                conn.request("POST", target, body=body, headers=headers)
+                response = conn.getresponse()
+                try:
+                    status = response.status
+                    reason = response.reason or ""
+                    raw_bytes = response.read()
+                    conn_hdr = (response.getheader("Connection") or "").lower()
+                    will_close = bool(getattr(response, "will_close", False))
+                finally:
+                    response.close()
+
+                if not will_close and "close" not in conn_hdr and 100 <= status < 600:
+                    keep_conn = True
+                return status, reason, raw_bytes
+            except (TimeoutError, socket.timeout):
+                raise
+            except _RETRYABLE_STALE_EXC as exc:
+                last_exc = exc
+                if reused and attempt == 0:
+                    continue
+                raise
+            except (http.client.HTTPException, OSError) as exc:
+                last_exc = exc
+                if reused and attempt == 0:
+                    continue
+                raise
+            finally:
+                if keep_conn:
+                    self._pool.release(key, conn)
+                else:
+                    _safe_close(conn)
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("HTTP POST failed without response")
+
     def _translate_via_http(
         self,
         text: str,
@@ -388,42 +652,40 @@ class Translator:
         started: float,
     ) -> TranslationResult:
         try:
-            endpoint = normalize_chat_completions_url(self.config.base_url)
+            endpoint = normalize_chat_completions_url(self.config.translator_url)
             if not (self.config.model or "").strip():
                 raise ValueError("model must not be empty")
             if self.config.timeout_s <= 0:
                 raise ValueError(f"timeout_s must be positive, got {self.config.timeout_s}")
 
-            payload = self.build_payload(text, target_language=lang)
+            payload, added_reasoning_keys = self._build_payload_with_meta(
+                text, target_language=lang
+            )
+            headers = self._build_headers()
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-            headers: dict[str, str] = {
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            }
-            api_key = (self.config.api_key or "").strip()
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            if self.config.extra_headers:
-                for hk, hv in self.config.extra_headers.items():
-                    if hk.lower() != "authorization" or not api_key:
-                        headers[hk] = hv
-
-            request = urllib.request.Request(
-                url=endpoint,
-                data=body,
-                headers=headers,
-                method="POST",
+            status, reason, raw_bytes = self._send_http_post(
+                endpoint, body, headers, self.config.timeout_s
             )
 
-            with urllib.request.urlopen(request, timeout=self.config.timeout_s) as response:
-                status = getattr(response, "status", 200)
-                if status < 200 or status >= 300:
-                    raise TranslatorError(
-                        f"Unexpected HTTP status {status}",
-                        status_code=status,
+            # Single soft retry without reasoning_effort/reasoning on HTTP 400 rejection
+            if status == 400 and added_reasoning_keys:
+                detail = _format_error_detail(raw_bytes)
+                retry_payload = _strip_rejected_reasoning_params(
+                    payload, detail, added_reasoning_keys
+                )
+                if retry_payload is not None:
+                    retry_body = json.dumps(retry_payload, ensure_ascii=False).encode("utf-8")
+                    status, reason, raw_bytes = self._send_http_post(
+                        endpoint, retry_body, headers, self.config.timeout_s
                     )
-                raw_bytes = response.read()
+
+            if status < 200 or status >= 300:
+                detail = _format_error_detail(raw_bytes)
+                msg = f"HTTP {status} {reason}".strip()
+                if detail:
+                    msg = f"{msg}: {detail}"
+                raise TranslatorError(msg, status_code=status)
 
             decoded = raw_bytes.decode("utf-8")
             parsed = json.loads(decoded)
@@ -440,17 +702,6 @@ class Translator:
                 target_language=lang,
                 skipped=False,
             )
-
-        except urllib.error.HTTPError as exc:
-            detail = _read_http_error_detail(exc)
-            msg = f"HTTP {exc.code} {exc.reason}".strip()
-            if detail:
-                msg = f"{msg}: {detail}"
-            return self._handle_error(text, lang, started, msg, status_code=exc.code, cause=exc)
-
-        except urllib.error.URLError as exc:
-            msg = _format_url_error(exc)
-            return self._handle_error(text, lang, started, msg, cause=exc)
 
         except (TimeoutError, socket.timeout) as exc:
             msg = f"Request timed out after {self.config.timeout_s}s"
@@ -502,6 +753,7 @@ class Translator:
 
 __all__ = [
     "DEFAULT_AUXILIARY_TASK",
+    "DEFAULT_REASONING_DISABLED_MODE",
     "DEFAULT_REASONING_EFFORT",
     "DEFAULT_TARGET_LANGUAGE",
     "DEFAULT_TEMPERATURE",

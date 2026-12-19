@@ -8,10 +8,12 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
+from unittest import mock
 
 from thinking_to.store import ThoughtStore
 
@@ -31,39 +33,17 @@ def _load_plugin_module(module_name: str = "thinking_to_root_plugin_test") -> An
     return module
 
 
-class _MockPluginLlm:
-    def __init__(self) -> None:
-        self.calls: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
-        self.fail_mode = False
-
-    def complete(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
-        self.calls.append((messages, kwargs))
-        if self.fail_mode:
-            raise RuntimeError("simulated ctx.llm failure")
-        user_text = messages[1]["content"]
-        return type(
-            "_Result",
-            (),
-            {"text": f"[RU] {user_text}", "model": "openai/gpt-oss-120b"},
-        )()
-
-
 class _MockPluginContext:
-    def __init__(
-        self,
-        settings: Optional[dict[str, Any]] = None,
-        *,
-        llm: Optional[Any] = None,
-    ) -> None:
+    def __init__(self, settings: Optional[dict[str, Any]] = None) -> None:
         self.plugin_id = "thinking-to"
         self.settings: dict[str, Any] = dict(settings or {})
         self.hooks: dict[str, Callable[..., Any]] = {}
+        self.tools: dict[str, dict[str, Any]] = {}
         self.commands: dict[str, dict[str, Any]] = {}
         self.auxiliary_tasks: dict[str, dict[str, Any]] = {}
         self.unload_callbacks: list[Callable[[], None]] = []
         self.get_config_calls: list[str] = []
         self.set_config_calls: list[tuple[str, Any]] = []
-        self.llm = llm if llm is not None else _MockPluginLlm()
 
     def get_config(self, key: str, default: Any = None) -> Any:
         self.get_config_calls.append(key)
@@ -99,6 +79,23 @@ class _MockPluginContext:
         del hold_stream
         self.hooks[hook_name] = callback
 
+    def register_tool(
+        self,
+        name: str,
+        toolset: str,
+        schema: dict[str, Any],
+        handler: Callable[..., Any],
+        description: str = "",
+        **kwargs: Any,
+    ) -> None:
+        self.tools[name] = {
+            "toolset": toolset,
+            "schema": schema,
+            "handler": handler,
+            "description": description,
+            "kwargs": kwargs,
+        }
+
     def register_command(
         self,
         name: str,
@@ -128,14 +125,20 @@ class _MockTranslatorServer:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.fail_mode = False
+        self.delay_s = 0.0
         state = self
 
         class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(length)
                 body = json.loads(raw.decode("utf-8"))
                 state.requests.append(body)
+
+                if state.delay_s > 0:
+                    time.sleep(state.delay_s)
 
                 if state.fail_mode:
                     err = b'{"error": {"message": "simulated failure"}}'
@@ -197,10 +200,10 @@ class TestPluginEntryPoint(unittest.TestCase):
     def setUp(self) -> None:
         self.server.requests.clear()
         self.server.fail_mode = False
+        self.server.delay_s = 0.0
         self._tmpdir = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmpdir.name)
         self.ctx: Optional[_MockPluginContext] = None
-        # Ensure clean singleton slot before each test
         existing = self.plugin_mod._RUNTIME_SLOT.peek()
         if existing is not None:
             existing.pipeline.shutdown(wait=True)
@@ -219,8 +222,7 @@ class TestPluginEntryPoint(unittest.TestCase):
         self,
         settings: Optional[dict[str, Any]] = None,
         *,
-        include_base_url: bool = True,
-        llm: Optional[Any] = None,
+        include_translator_url: bool = True,
     ) -> _MockPluginContext:
         cfg: dict[str, Any] = {
             "translator_model": "openai/gpt-oss-120b",
@@ -230,17 +232,16 @@ class TestPluginEntryPoint(unittest.TestCase):
             "flush_idle_ms": 0,
             "write_live_log": True,
         }
-        if include_base_url:
-            cfg["provider_base_url"] = self.server.base_url
+        if include_translator_url:
+            cfg["translator_url"] = self.server.base_url
         if settings:
             cfg.update(settings)
-        ctx = _MockPluginContext(cfg, llm=llm)
+        ctx = _MockPluginContext(cfg)
         self.ctx = ctx
         self.plugin_mod.register(ctx)
 
         runtime = self.plugin_mod._RUNTIME_SLOT.peek()
         assert runtime is not None
-        # Redirect ThoughtStore to isolated temp dir so tests never touch user ~/.hermes
         temp_store = ThoughtStore(
             keep_history_count=runtime.pipeline.settings.keep_history_count,
             write_live_log=runtime.pipeline.settings.write_live_log,
@@ -250,20 +251,40 @@ class TestPluginEntryPoint(unittest.TestCase):
         runtime.pipeline._owns_store = True
         return ctx
 
-    def test_register_hooks_kwargs_aux_task_command_and_unload(self) -> None:
+    def _wait_for_records(
+        self,
+        expected: int,
+        *,
+        session_id: Optional[str] = None,
+        timeout_s: float = 3.0,
+    ) -> list[Any]:
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        assert rt is not None
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            records = rt.pipeline.store.get_last(limit=50, session_id=session_id)
+            if len(records) >= expected:
+                return records
+            time.sleep(0.02)
+        return rt.pipeline.store.get_last(limit=50, session_id=session_id)
+
+    def test_register_hooks_tool_command_and_unload(self) -> None:
         ctx = self._register_with_temp_store()
         expected_hooks = {
             "on_stream_start",
             "on_stream_delta",
             "on_stream_end",
             "on_session_end",
+            "pre_llm_call",
         }
         self.assertEqual(set(ctx.hooks.keys()), expected_hooks)
         self.assertNotIn("transform_reasoning_display", ctx.hooks)
+        self.assertEqual(ctx.auxiliary_tasks, {})
 
         # Reserved key "model" must never be read or written via ctx config APIs
         self.assertNotIn("model", ctx.get_config_calls)
         self.assertIn("translator_model", ctx.get_config_calls)
+        self.assertIn("translator_url", ctx.get_config_calls)
         self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
 
         for name, fn in ctx.hooks.items():
@@ -273,27 +294,51 @@ class TestPluginEntryPoint(unittest.TestCase):
             )
             self.assertTrue(has_var_kw, f"Hook {name} must accept **kwargs")
 
-        self.assertIn("thinking_to", ctx.auxiliary_tasks)
-        aux_task = ctx.auxiliary_tasks["thinking_to"]
-        self.assertEqual(
-            aux_task["defaults"],
-            {
-                "model": "openai/gpt-oss-120b",
-                "reasoning_effort": "none",
-                "timeout": 6.0,
-                "extra_body": {"reasoning": {"enabled": False}},
-            },
-        )
+        self.assertIn("set_thinking_language", ctx.tools)
+        tool = ctx.tools["set_thinking_language"]
+        self.assertEqual(tool["toolset"], "thinking_to")
+        self.assertEqual(tool["schema"]["name"], "set_thinking_language")
+        self.assertIn("language", tool["schema"]["parameters"]["properties"])
+        self.assertEqual(tool["schema"]["parameters"]["required"], ["language"])
 
         self.assertIn("thinking-to", ctx.commands)
         self.assertEqual(ctx.commands["thinking-to"]["busy_policy"], "dispatch")
         self.assertEqual(len(ctx.unload_callbacks), 1)
         self.assertIsNotNone(self.plugin_mod._RUNTIME_SLOT.peek())
 
-        ctx.trigger_unload()
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        with mock.patch.object(rt.pipeline, "shutdown", wraps=rt.pipeline.shutdown) as spy:
+            ctx.trigger_unload()
+            spy.assert_called_once_with(wait=True)
         self.assertIsNone(self.plugin_mod._RUNTIME_SLOT.peek())
 
-    def test_observer_mode_flow_and_ignores_text_deltas(self) -> None:
+    def test_missing_translator_url_warns_status_and_skips_requests(self) -> None:
+        with self.assertLogs("thinking_to", level="WARNING") as logs:
+            ctx = self._register_with_temp_store(include_translator_url=False)
+
+        self.assertTrue(
+            any("translator_url" in msg for msg in logs.output),
+            f"Expected translator_url warning, got {logs.output}",
+        )
+
+        status_out = ctx.commands["thinking-to"]["handler"]("status")
+        self.assertIn("translator_url=<missing>", status_out)
+        self.assertIn("plugins.entries.thinking-to.settings.translator_url", status_out)
+
+        on_out = ctx.commands["thinking-to"]["handler"]("on")
+        self.assertIn("translator_url", on_out)
+
+        ctx.hooks["on_stream_start"](session_id="s-missing", turn_id="t1")
+        ctx.hooks["on_stream_delta"](
+            session_id="s-missing",
+            turn_id="t1",
+            kind="reasoning",
+            delta="Should not make HTTP call without translator_url.",
+        )
+        ctx.hooks["on_stream_end"](session_id="s-missing", turn_id="t1")
+        self.assertEqual(len(self.server.requests), 0)
+
+    def test_observer_mode_flow_ignores_text_deltas_and_fail_open(self) -> None:
         ctx = self._register_with_temp_store({"mode": "observer"})
 
         ctx.hooks["on_stream_start"](
@@ -302,7 +347,7 @@ class TestPluginEntryPoint(unittest.TestCase):
             iteration=0,
             surface="cli",
         )
-        # Normal text delta must be ignored
+        # Normal text delta must be ignored (M7: zero requests when no reasoning)
         ctx.hooks["on_stream_delta"](
             session_id="sess-obs",
             turn_id="turn-1",
@@ -310,74 +355,52 @@ class TestPluginEntryPoint(unittest.TestCase):
             kind="text",
             delta="Regular user answer should not be translated.",
         )
+        ctx.hooks["on_stream_end"](session_id="sess-obs", turn_id="turn-1", iteration=0)
+        self.assertEqual(len(self.server.requests), 0)
+
         # Reasoning delta should be buffered & translated
+        ctx.hooks["on_stream_start"](
+            session_id="sess-obs",
+            turn_id="turn-2",
+            iteration=0,
+        )
         ctx.hooks["on_stream_delta"](
             session_id="sess-obs",
-            turn_id="turn-1",
+            turn_id="turn-2",
             iteration=0,
             kind="reasoning",
             delta="Let us inspect `main.py` before making edits. ",
         )
         ctx.hooks["on_stream_end"](
             session_id="sess-obs",
-            turn_id="turn-1",
+            turn_id="turn-2",
             iteration=0,
             finished=True,
         )
 
+        records = self._wait_for_records(1, session_id="sess-obs")
         self.assertEqual(len(self.server.requests), 1)
-        rt = self.plugin_mod._RUNTIME_SLOT.peek()
-        records = rt.pipeline.store.get_last(limit=5, session_id="sess-obs")
         self.assertEqual(len(records), 1)
         self.assertTrue(records[0].translated_text.startswith("[RU] "))
         self.assertIn("`main.py`", records[0].translated_text)
-        self.assertTrue((self.tmp_path / "live.log").exists())
+        live_log = self.tmp_path / "live.log"
+        deadline = time.monotonic() + 2.0
+        while not live_log.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(live_log.exists())
 
-    def test_ctx_llm_auxiliary_task_flow_and_fail_open(self) -> None:
-        llm = _MockPluginLlm()
-        ctx = self._register_with_temp_store(include_base_url=False, llm=llm)
-
-        ctx.hooks["on_stream_start"](session_id="sess-llm", turn_id="t1", iteration=0)
+        # Fail-open when HTTP endpoint returns 500
+        self.server.fail_mode = True
+        ctx.hooks["on_stream_start"](session_id="sess-err", turn_id="t3")
         ctx.hooks["on_stream_delta"](
-            session_id="sess-llm",
-            turn_id="t1",
-            iteration=0,
-            kind="reasoning",
-            delta="Checking `settings.py` through ctx.llm auxiliary task.",
-        )
-        ctx.hooks["on_stream_end"](session_id="sess-llm", turn_id="t1", iteration=0)
-
-        self.assertEqual(len(self.server.requests), 0)
-        self.assertEqual(len(llm.calls), 1)
-        _msgs, kwargs = llm.calls[0]
-        self.assertEqual(kwargs["task"], "thinking_to")
-        self.assertEqual(kwargs["temperature"], 0.1)
-        self.assertEqual(kwargs["timeout"], 6.0)
-        self.assertNotIn("model", kwargs)
-        self.assertNotIn("provider", kwargs)
-
-        rt = self.plugin_mod._RUNTIME_SLOT.peek()
-        records = rt.pipeline.store.get_last(limit=5, session_id="sess-llm")
-        self.assertEqual(len(records), 1)
-        self.assertEqual(
-            records[0].translated_text,
-            "[RU] Checking `settings.py` through ctx.llm auxiliary task.",
-        )
-        self.assertFalse(records[0].fallback)
-
-        # Fail-open when ctx.llm raises
-        llm.fail_mode = True
-        ctx.hooks["on_stream_start"](session_id="sess-llm-err", turn_id="t2", iteration=0)
-        ctx.hooks["on_stream_delta"](
-            session_id="sess-llm-err",
-            turn_id="t2",
-            iteration=0,
+            session_id="sess-err",
+            turn_id="t3",
             kind="reasoning",
             delta="Fallback preserves original reasoning text.",
         )
-        ctx.hooks["on_stream_end"](session_id="sess-llm-err", turn_id="t2", iteration=0)
+        ctx.hooks["on_stream_end"](session_id="sess-err", turn_id="t3")
 
-        err_records = rt.pipeline.store.get_last(limit=5, session_id="sess-llm-err")
+        err_records = self._wait_for_records(1, session_id="sess-err")
         self.assertEqual(len(err_records), 1)
         self.assertEqual(
             err_records[0].translated_text,
@@ -385,30 +408,210 @@ class TestPluginEntryPoint(unittest.TestCase):
         )
         self.assertTrue(err_records[0].fallback)
 
-    def test_slash_command_subcommands(self) -> None:
+    def test_set_thinking_language_tool(self) -> None:
+        ctx = self._register_with_temp_store()
+        handler = ctx.tools["set_thinking_language"]["handler"]
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        assert rt is not None
+
+        res = json.loads(handler({"language": "Ukrainian"}))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["target_language"], "uk")
+        self.assertEqual(rt.pipeline.settings.target_language, "uk")
+        self.assertEqual(ctx.settings["target_language"], "uk")
+        self.assertIn(("target_language", "uk"), ctx.set_config_calls)
+
+        res_name = json.loads(handler({"language": "русский"}))
+        self.assertTrue(res_name["ok"])
+        self.assertEqual(res_name["target_language"], "ru")
+
+        res_region = json.loads(handler({"language": "pt_BR"}))
+        self.assertTrue(res_region["ok"])
+        self.assertEqual(res_region["target_language"], "pt-br")
+
+        bad = json.loads(handler({"language": "not valid lang!"}))
+        self.assertFalse(bad["ok"])
+        self.assertIn("error", bad)
+
+        empty = json.loads(handler({}))
+        self.assertFalse(empty["ok"])
+
+    def test_pre_llm_call_auto_detects_language_and_ignores_ambiguous(self) -> None:
+        ctx = self._register_with_temp_store({"target_language": "ru"})
+        hook = ctx.hooks["pre_llm_call"]
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        assert rt is not None
+
+        # Short / ambiguous / code-only / URL / path messages must NOT flip language
+        for msg in (
+            "",
+            "ok",
+            "yes",
+            "12345",
+            "https://example.com/some/very/long/path",
+            "C:\\Users\\test\\project\\main.py",
+            "`def explain_how_the_parser_works(value): return value`",
+            "```python\ndef foo(x):\n    return x + 1\n```\nfix",
+            "fix bug",
+        ):
+            ret = hook(session_id="s-lang", user_message=msg)
+            self.assertIsNone(ret)
+            self.assertEqual(
+                rt.pipeline.settings.target_language,
+                "ru",
+                f"Should not flip on {msg!r}",
+            )
+
+        # Clear English switch (transient runtime update; config.yaml untouched)
+        self.assertIsNone(
+            hook(
+                session_id="s-lang",
+                user_message="Please explain how this function works and check the tests.",
+            )
+        )
+        self.assertEqual(rt.pipeline.settings.target_language, "en")
+        self.assertEqual(ctx.settings["target_language"], "ru")
+
+        # Clear Russian switch
+        self.assertIsNone(
+            hook(
+                session_id="s-lang",
+                user_message="Исправь, пожалуйста, ошибку в этом файле `app.py`.",
+            )
+        )
+        self.assertEqual(rt.pipeline.settings.target_language, "ru")
+
+        # Clear Ukrainian switch
+        self.assertIsNone(
+            hook(
+                session_id="s-lang",
+                user_message="Перевір, будь ласка, цей файл і поясни що потрібно змінити.",
+            )
+        )
+        self.assertEqual(rt.pipeline.settings.target_language, "uk")
+
+        # Clear German switch
+        self.assertIsNone(
+            hook(
+                session_id="s-lang",
+                user_message="Bitte erkläre mir, wie diese Funktion funktioniert.",
+            )
+        )
+        self.assertEqual(rt.pipeline.settings.target_language, "de")
+
+        # Multimodal message content list
+        self.assertIsNone(
+            hook(
+                session_id="s-lang",
+                user_message=[
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+                    {"type": "text", "text": "What is the difference between these two views?"},
+                ],
+            )
+        )
+        self.assertEqual(rt.pipeline.settings.target_language, "en")
+
+        # Preserve region tag when detected primary matches
+        rt.pipeline.update_settings(target_language="zh-cn")
+        self.assertIsNone(hook(session_id="s-lang", user_message="请解释一下这个函数是如何工作的。"))
+        self.assertEqual(rt.pipeline.settings.target_language, "zh-cn")
+
+        # Japanese & Korean detection
+        self.assertIsNone(hook(session_id="s-lang", user_message="この関数がどのように動作するか説明してください。"))
+        self.assertEqual(rt.pipeline.settings.target_language, "ja")
+        self.assertIsNone(hook(session_id="s-lang", user_message="이 함수가 어떻게 작동하는지 설명해 주세요."))
+        self.assertEqual(rt.pipeline.settings.target_language, "ko")
+
+        # Disabled plugin skips auto-detection
+        rt.pipeline.update_settings(enabled=False, target_language="ru")
+        self.assertIsNone(
+            hook(session_id="s-lang", user_message="Please explain how this parser works.")
+        )
+        self.assertEqual(rt.pipeline.settings.target_language, "ru")
+
+    def test_stream_seq_separation_and_non_blocking_end(self) -> None:
+        ctx = self._register_with_temp_store()
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        assert rt is not None
+
+        with (
+            mock.patch.object(rt.pipeline, "start_stream", wraps=rt.pipeline.start_stream) as spy_start,
+            mock.patch.object(rt.pipeline, "push_delta", wraps=rt.pipeline.push_delta) as spy_push,
+            mock.patch.object(rt.pipeline, "end_stream", wraps=rt.pipeline.end_stream) as spy_end,
+            mock.patch.object(rt.pipeline, "end_session", wraps=rt.pipeline.end_session) as spy_sess_end,
+        ):
+            # Turn 1 without stream_id or turn_id
+            ctx.hooks["on_stream_start"](session_id="sess-seq")
+            ctx.hooks["on_stream_delta"](
+                session_id="sess-seq",
+                kind="reasoning",
+                delta="First turn without explicit stream id.",
+            )
+            ctx.hooks["on_stream_end"](session_id="sess-seq")
+
+            # Turn 2 without stream_id or turn_id
+            ctx.hooks["on_stream_start"](session_id="sess-seq")
+            ctx.hooks["on_stream_delta"](
+                session_id="sess-seq",
+                kind="reasoning",
+                delta="Second turn without explicit stream id.",
+            )
+            ctx.hooks["on_stream_end"](session_id="sess-seq")
+
+            ctx.hooks["on_session_end"](session_id="sess-seq")
+
+            self.assertEqual(spy_start.call_args_list[0].args, ("sess-seq", "seq-1"))
+            self.assertEqual(spy_start.call_args_list[1].args, ("sess-seq", "seq-2"))
+            self.assertEqual(spy_push.call_args_list[0].kwargs["stream_id"], "seq-1")
+            self.assertEqual(spy_push.call_args_list[1].kwargs["stream_id"], "seq-2")
+            self.assertEqual(spy_end.call_args_list[0].args, ("sess-seq", "seq-1"))
+            self.assertFalse(spy_end.call_args_list[0].kwargs["wait"])
+            self.assertEqual(spy_end.call_args_list[1].args, ("sess-seq", "seq-2"))
+            self.assertFalse(spy_end.call_args_list[1].kwargs["wait"])
+            self.assertFalse(spy_sess_end.call_args_list[0].kwargs["wait"])
+
+        records = self._wait_for_records(2, session_id="sess-seq")
+        self.assertEqual({r.stream_id for r in records}, {"seq-1", "seq-2"})
+
+    def test_slash_command_subcommands_and_session_filter(self) -> None:
         ctx = self._register_with_temp_store()
         cmd = ctx.commands["thinking-to"]["handler"]
 
         empty_last = cmd("last")
         self.assertIn("no translated reasoning", empty_last.lower())
 
-        # Record entry via observer
         ctx.hooks["on_stream_delta"](
-            session_id="sess-cmd",
+            session_id="sess-a",
             turn_id="t1",
             kind="reasoning",
-            delta="First thought for command test.",
+            delta="First thought for session alpha.",
         )
-        ctx.hooks["on_stream_end"](session_id="sess-cmd", turn_id="t1")
+        ctx.hooks["on_stream_end"](session_id="sess-a", turn_id="t1")
+        self._wait_for_records(1, session_id="sess-a")
+
+        ctx.hooks["on_stream_delta"](
+            session_id="sess-b",
+            turn_id="t2",
+            kind="reasoning",
+            delta="Second thought for session beta.",
+        )
+        ctx.hooks["on_stream_end"](session_id="sess-b", turn_id="t2")
+        self._wait_for_records(1, session_id="sess-b")
 
         status_out = cmd("status")
         self.assertIn("thinking-to: on", status_out)
         self.assertIn("mode=observer", status_out)
         self.assertIn("translator_model=openai/gpt-oss-120b", status_out)
-        self.assertIn("translated=1", status_out)
+        self.assertIn(f"translator_url={self.server.base_url}", status_out)
+        self.assertIn("translated=2", status_out)
 
-        last_out = cmd("last 1")
-        self.assertIn("[RU] First thought for command test.", last_out)
+        last_a = cmd("last 5 sess-a")
+        self.assertIn("session=sess-a", last_a)
+        self.assertIn("First thought for session alpha.", last_a)
+        self.assertNotIn("session beta", last_a)
+
+        empty_c = cmd("last 5 sess-c")
+        self.assertIn("sess-c", empty_c)
 
         self.assertIn("positive integer", cmd("last 0"))
 
@@ -417,15 +620,14 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertEqual(ctx.settings["enabled"], False)
         self.assertIn(("enabled", False), ctx.set_config_calls)
 
-        # Disabled plugin ignores reasoning deltas
         ctx.hooks["on_stream_delta"](
-            session_id="sess-cmd",
-            turn_id="t2",
+            session_id="sess-a",
+            turn_id="t3",
             kind="reasoning",
             delta="Should be ignored while disabled.",
         )
-        ctx.hooks["on_stream_end"](session_id="sess-cmd", turn_id="t2")
-        self.assertEqual(len(self.server.requests), 1)
+        ctx.hooks["on_stream_end"](session_id="sess-a", turn_id="t3")
+        self.assertEqual(len(self.server.requests), 2)
 
         on_out = cmd("on")
         self.assertIn("enabled", on_out)
@@ -435,10 +637,10 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertIn("'uk'", lang_out)
         self.assertEqual(ctx.settings["target_language"], "uk")
         self.assertIn(("target_language", "uk"), ctx.set_config_calls)
-        self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
-
+        self.assertIn("invalid language", cmd("lang ???").lower())
         self.assertIn("Usage:", cmd("lang"))
         self.assertIn("Usage:", cmd("unknown-subcommand"))
+        self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
 
 
 if __name__ == "__main__":

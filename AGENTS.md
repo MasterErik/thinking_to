@@ -1,80 +1,94 @@
 # AGENTS.md — `thinking_to`
 
 Руководство для ИИ-агентов и разработчиков, работающих в репозитории `C:\Java\go\thinking_to`.
-Исходный архитектурный документ проекта: `plan.md`.
+Актуальная документация: [docs/README.md](docs/README.md), [docs/architecture.md](docs/architecture.md), [docs/hooks.md](docs/hooks.md), [docs/architectural-review.md](docs/architectural-review.md), исходный план и решения: [plan.md](plan.md).
 
 ## 1. Назначение проекта
 
-`thinking_to` — внешний плагин для **Hermes Agent** (Plugin Manifest v2, Python 3.11+, совместимость с `plugins.isolation: in_process` и `host`).
-Задача плагина — переводить поток внутренних размышлений LLM (`reasoning` / `<think>` / `thinkingConfig`) на целевой язык (по умолчанию `ru`) в реальном времени через быструю модель-переводчик.
+`thinking_to` — самостоятельный внешний **observer-only** плагин для **Hermes Agent** (Plugin Manifest v2, Python 3.11+, pure stdlib, совместимость с `plugins.isolation: in_process` и `host`).
+Задача плагина — переводить поток внутренних размышлений LLM (`kind="reasoning"`) на целевой язык (по умолчанию `ru`) в реальном времени через быструю модель-переводчик (по умолчанию `openai/gpt-oss-120b`) по обязательному OpenAI-compatible адресу `translator_url`.
 
 ## 2. Критические инварианты (не нарушать)
 
 1. **Неизменность истории и API-подписей:**
-   - Переводится **только копия для UI / наблюдателя**.
+   - Плагин работает строго в режиме `observer` (без патчей ядра и без подмены ответа).
    - Оригинальные поля сообщений (`assistant_msg["reasoning"]`, `thoughtSignature` Gemini, `thinking`/`signature` Anthropic, `reasoningContent` Bedrock/OpenAI), отправляемые провайдеру на следующем ходе, **никогда не изменяются**.
 2. **Защита от рекурсии:**
-   - Вызов модели-переводчика выполняется напрямую (OpenAI-compat / HTTP вне `AIAgent`), без `reasoning_callback` и с отключённым reasoning (`reasoning_effort: none` / без thinking).
-3. **Умный пропуск уже переведённого текста:**
-   - Перед вызовом переводчика из фрагмента исключаются inline-код `` `...` ``, блоки кода, пути (`C:\...`, `/...`) и URL. Если доля символов целевого алфавита `>= skip_if_target_script_ratio` (или букв меньше порога), фрагмент пропускается за 0 мс без запроса к LLM.
-4. **Fail-open по умолчанию:**
-   - При ошибке сети, HTTP-ошибке или таймауте (`timeout_s`) плагин не блокирует основной поток и (при `preserve_original_on_error: true`) отдаёт оригинальный текст.
-5. **Сохранение кода, путей и идентификаторов:**
-   - Системный промпт переводчика и чанкер не должны искажать имена файлов, путей Windows/POSIX, CLI-команды, имена переменных/символов, JSON-ключи и блоки кода ```` ```...``` ````.
-6. **Строгий порядок FIFO и изоляция сессий:**
-   - Буферы и очереди привязываются к `(hermes_home_key, session_id, stream_id)`. Параллельные сессии не смешиваются; доставка переведённых чанков идёт строго в порядке поступления.
+   - Вызов модели-переводчика выполняется напрямую по HTTP/1.1 keep-alive (`http.client`, вне `AIAgent`), без `reasoning_callback` и с отключённым reasoning (`reasoning_effort: "none"` и `reasoning: {"enabled": False}` в режиме `auto`, с мягким одиночным retry при HTTP 400).
+   - Если основная модель не присылает дельты с `kind="reasoning"`, плагин не делает ни одного запроса к переводчику.
+3. **Обязательный `translator_url` и строгие секреты:**
+   - `translator_url` обязателен всегда; **никакого** скрытого fallback на сторонние `auxiliary.*` блоки из `config.yaml`. При отсутствии/невалидности URL плагин логирует предупреждение, сообщает об этом в `/thinking-to status` / `on` и пропускает обработку потоков.
+   - Секреты читаются строго через `agent.secret_scope.get_secret` (по имени переменной `api_key_env`). Никогда не хранить plaintext `api_key` в `config.yaml`/`plugin.yaml`, не читать `os.environ` напрямую, и всегда держать `repr=False` на полях `api_key`.
+4. **Пропуск без LLM только для пустого текста и `en`:**
+   - Отдельный модуль детекта языка мыслей удалён: модели обычно мыслят на английском. Чанк пропускается за 0 мс (`skipped=True`) только если текст пуст или первичный подтег `target_language` равен `"en"`.
+5. **Fail-open по умолчанию:**
+   - При ошибке сети, HTTP-ошибке, таймауте (`timeout_s`) или некорректном ответе плагин не блокирует основной поток и (при `preserve_original_on_error: true`) возвращает исходный текст (`fallback=True`).
+6. **Сохранение кода, путей и идентификаторов:**
+   - Системный промпт переводчика и `chunker.py` (инкрементальное сканирование, учёт code fences и inline backticks) не должны искажать имена файлов, пути Windows/POSIX, CLI-команды, имена переменных/символов, JSON-ключи и блоки кода ```` ```...``` ````.
+7. **Строгий порядок FIFO, неблокирующие хуки и изоляция потоков:**
+   - Буферы и очереди привязываются к `(hermes_home_key, session_id, stream_id)` (при отсутствии `stream_id`/`turn_id` генерируется монотонный per-session `stream_seq`).
+   - Воркеры самозавершаются после опустошения очереди и буфера; `on_stream_end` и `on_session_end` вызываются с `wait=False` (`shutdown(wait=True)` только в `_on_unload`).
+   - Снимок `(settings, translator)` защищён `self._config_lock`.
+   - `ThoughtStore.close()` закрывает только соединения, созданные самим `ThoughtStore` (или через `db_factory`), и никогда не закрывает внешнее `db_conn` или `plugin_db()`.
 
 ## 3. Контракт Hermes Plugin SDK и изоляция (`host` / `in_process`)
 
-Плагин обязан проходить `hermes plugins validate` без предупреждений о приватных импортах и работать при `plugins.isolation: host`.
+Плагин обязан проходить `hermes plugins validate` с `ok: true`, `host_ready: true` и `0 warnings`, и работать при `plugins.isolation: host`.
 
-- **Только Public Plugin API** (список в `hermes_cli/data/plugin_api.json` в дереве `hermes-agent`):
-  - Манифест `plugin.yaml` (`manifest_version: 2`, `name: thinking-to`) + точка входа `register(ctx)` в корневом `__init__.py`.
-  - Конфигурация: `ctx.get_config(key, default)` / `ctx.set_config(key, value)` (поддерево `plugins.entries.thinking-to.settings.*` в `config.yaml`).
-  - Команды и хуки: `ctx.register_command(...)`, `ctx.register_hook(...)`.
-  - Персистентное хранилище и live-логи: только через `plugins.plugin_storage` (`plugin_data_dir("thinking-to")`, `plugin_db("thinking-to")`) или `ctx.state`. Запрещено писать состояние в каталог установки плагина (`~/.hermes/plugins/...`).
-  - Секреты: только через `agent.secret_scope.get_secret(...)`. Никогда не хранить ключи в `config.yaml` / `plugin.yaml` и не читать учётные данные напрямую из `os.environ`.
-  - Потоки/воркеры: запускать с сохранением профиля (`agent.memory_provider.spawn_context_thread` или явное копирование `contextvars`), не через голый `threading.Thread` без контекста профиля; не кэшировать `hermes_home` глобально.
-  - Потокобезопасные ленивые синглтоны: `plugins.plugin_utils.SingletonSlot` / `lazy_singleton`.
-- **Два режима интеграции:**
-  - **Вариант B (observer, работает на стоковом Hermes без правок ядра):** подписка на `on_stream_start`, `on_stream_delta` (требует `plugins.stream_reasoning_deltas: true`), `on_stream_end`, `on_session_end`; запись в SQLite (`plugin_db`) / опциональный `live.log`; команда `/thinking-to`.
-  - **Вариант A (`display_transform`, после опционального патча ядра `hermes-agent`):** хук `transform_reasoning_display` (`phase="delta" | "flush"`). В этом репозитории патч ядра `hermes-agent` не хранится как часть рантайма плагина; плагин должен корректно работать в обоих режимах (включая `mode: auto`).
+- **Только Public Plugin API:**
+  - Манифест `plugin.yaml` (`manifest_version: 2`, `name: thinking-to`, 5 `provides_hooks`, 1 `provides_tools`).
+  - Конфигурация: `ctx.get_config(key, default)` / `ctx.set_config(key, value)` (поддерево `plugins.entries.thinking-to.settings.*`).
+  - Хуки: `on_stream_start`, `on_stream_delta`, `on_stream_end`, `on_session_end`, `pre_llm_call` (чистый observer, возвращает `None`, автоопределяет язык сообщения пользователя).
+  - Инструмент: `set_thinking_language` (toolset `"thinking_to"`).
+  - Команда: `/thinking-to <status | last [N] [session_id] | on | off | lang <code>>`.
+  - Персистентное хранилище и live-логи: `plugins.plugin_storage` (`plugin_data_dir("thinking-to")`, `plugin_db("thinking-to")`). Запрещено писать состояние в каталог установки плагина.
+  - Секреты: `agent.secret_scope.get_secret(...)`.
+  - Потоки/воркеры: `agent.memory_provider.spawn_context_thread` (или явное копирование `contextvars`).
+  - Синглтон рантайма: `plugins.plugin_utils.SingletonSlot`.
+- **Динамическая смена языка (3 механизма):**
+  1. Инструмент `set_thinking_language` (валидирует, обновляет рантайм, сохраняет через `ctx.set_config`).
+  2. Хук `pre_llm_call` (лёгкий stdlib-детектор без сырых backtick-литералов в regex; меняет рантайм транзиентно без перезаписи `config.yaml`).
+  3. Команда `/thinking-to lang <code>` (валидирует, обновляет рантайм, сохраняет через `ctx.set_config`).
 
-## 4. Планируемая структура проекта
+## 4. Актуальная структура проекта
 
 ```text
 thinking_to/
 ├── AGENTS.md                       # правила работы в репозитории
-├── plan.md                         # архитектура, спецификация, этапы и риски
-├── plugin.yaml                     # манифест плагина (manifest_version: 2, name: thinking-to)
+├── plan.md                         # архитектура, принятые решения (раздел 7) и риски
+├── plugin.yaml                     # манифест v2 (name: thinking-to, 5 hooks, 1 tool)
 ├── README.md                       # установка, настройка config.yaml, команды
-├── __init__.py                     # точка входа register(ctx), регистрация хуков и /thinking-to
+├── __init__.py                     # точка входа register(ctx), хуки, tool, /thinking-to
+├── docs/                           # подробная архитектурная документация
+│   ├── README.md
+│   ├── architecture.md
+│   ├── hooks.md
+│   └── architectural-review.md
 ├── thinking_to/
 │   ├── __init__.py
-│   ├── settings.py                 # чтение settings + значения по умолчанию + fallback на auxiliary
-│   ├── lang_detect.py              # быстрая эвристика целевого алфавита
-│   ├── chunker.py                  # потоковый буфер по границам предложений/абзацев
-│   ├── translator.py               # HTTP/OpenAI-compat клиент перевода без reasoning
-│   ├── pipeline.py                 # per-session очереди, FIFO-доставка, flush и TTL-очистка
-│   └── store.py                    # SQLite-история (plugin_db) и опциональный live.log
+│   ├── settings.py                 # PluginSettings, валидация translator_url/языка, secret_scope
+│   ├── chunker.py                  # инкрементальный потоковый буфер + code-fence метаданные
+│   ├── translator.py               # HTTP/1.1 keep-alive клиент, нормализация URL, 400 retry
+│   ├── pipeline.py                 # observer-only очереди, FIFO, _config_lock, auto-exit воркер
+│   └── store.py                    # SQLite (миграция skipped) и ротация live.log
 └── tests/
-    ├── test_lang_detect.py
+    ├── conftest.py
     ├── test_chunker.py
     ├── test_translator.py
-    └── test_pipeline.py
+    ├── test_pipeline.py
+    ├── test_settings_store.py
+    └── test_plugin.py
 ```
 
 ## 5. Правила разработки и проверки
 
-- **Поэтапность по `plan.md`:**
-  1. Чистая логика модулей (`settings`, `lang_detect`, `chunker`, `translator`, `pipeline`, `store`) + unit-тесты (TDD).
-  2. Интеграция с Hermes SDK (`__init__.py`, `plugin.yaml`, Вариант B, `hermes plugins validate`).
-  3. Поддержка Варианта A (`transform_reasoning_display`) при наличии соответствующего хука в ядре.
 - **Тестирование:**
-  - Все новые модули и фиксы покрываются unit-тестами в `tests/` (использовать локальные mock HTTP-серверы для `translator.py`, не делать реальных сетевых вызовов в unit-тестах).
-  - Проверять запуск тестов локально (через `uv run pytest` / `python -m pytest` / `python -m unittest` в зависимости от настроенного окружения).
-  - При проверке интеграции с Hermes обязательно прогонять `hermes plugins validate`.
-- **Чистота репозитория и безопасность:**
-  - Никогда не коммитить `.env`, API-ключи, токены, SQLite-базы (`*.db`), логи (`live.log`) и кэши (`.venv/`, `__pycache__/`, `.pytest_cache/`).
+  - Все изменения покрываются unit-тестами в `tests/` (локальные mock HTTP-серверы для `translator.py`, без реальных сетевых вызовов).
+  - Запуск тестов: `uv run --with pytest python -m pytest -q`.
+  - Валидация Hermes: `hermes plugins validate C:\Java\go\thinking_to --json` (ожидается `ok: true`, `host_ready: true`, `warnings: []`) и `hermes plugins doctor C:\Java\go\thinking_to --ci`.
+- **Безопасность и сканер Hermes:**
+  - Не использовать сырые литералы обратных кавычек в regex (использовать `chr(96)` или посимвольный парсинг), чтобы не вызывать ложное срабатывание `inline_shell_exec` сканера Hermes.
+- **Чистота репозитория:**
+  - Никогда не коммитить `.env`, API-ключи, токены, SQLite-базы (`*.db`), логи (`live.log`, `live.log.1`) и кэши (`.venv/`, `__pycache__/`, `.pytest_cache/`).
   - Не добавлять в репозиторий код ядра `hermes-agent` — это самостоятельный плагин.
-  - При изменении контрактов настроек, хуков или структуры модулей синхронно обновлять `README.md` и `plan.md`.
+  - При изменении контрактов настроек, хуков, инструментов или структуры модулей синхронно обновлять `README.md`, `docs/` и `plan.md`.

@@ -255,5 +255,74 @@ class TestReasoningChunkerIdleAndFlush(unittest.TestCase):
             self.assertLessEqual(len(chunk), 450)
 
 
+class TestReasoningChunkerIncrementalAndLongFence(unittest.TestCase):
+    def test_incremental_scan_avoids_quadratic_rescanning(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=50, buffer_max_chars=1500)
+        scanned_chars = 0
+        orig_scan = chunker._scan_boundaries
+
+        def counting_scan(text, limit, **kwargs):
+            nonlocal scanned_chars
+            start_pos = kwargs.get("start_pos", 0)
+            scanned_chars += max(0, min(limit, len(text)) - start_pos)
+            return orig_scan(text, limit, **kwargs)
+
+        chunker._scan_boundaries = counting_scan  # type: ignore[method-assign]
+
+        # Single long unclosed word/code fragment with no safe prose boundary.
+        text = "a" * 1200
+        for ch in text:
+            self.assertEqual(chunker.push(ch), [])
+
+        # Quadratic scanning would scan ~sum(50..1200) ≈ 720,000 chars.
+        # Incremental scanning should scan ~len(text) chars.
+        self.assertLess(scanned_chars, len(text) * 2)
+        flushed = chunker.flush()
+        self.assertEqual("".join(flushed), text)
+
+    def test_long_unclosed_code_fence_metadata_and_newline_splits(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=20, buffer_max_chars=70)
+        lines = [
+            "```python\n",
+            "alpha = 'first line inside code block'\n",
+            "beta = 'second line inside code block'\n",
+            "gamma = 'third line inside code block'\n",
+            "delta = 'fourth line inside code block'\n",
+        ]
+        text = "".join(lines)
+        emitted_meta: list[tuple[str, bool]] = []
+        for idx in range(0, len(text), 4):
+            emitted_meta.extend(chunker.push_with_meta(text[idx : idx + 4]))
+        last_pushed_meta = emitted_meta[-1][1]
+        self.assertEqual(chunker.chunk_starts_in_code_fence, last_pushed_meta)
+        emitted_meta.extend(chunker.flush_with_meta())
+
+        self.assertGreaterEqual(len(emitted_meta), 3)
+        self.assertFalse(emitted_meta[0][1])  # Opens the fence
+        for _chunk, starts_in_fence in emitted_meta[1:]:
+            self.assertTrue(starts_in_fence)
+        self.assertTrue(chunker.in_code_fence)
+        self.assertTrue(chunker.chunk_starts_in_code_fence)
+
+        chunks = [c for c, _ in emitted_meta]
+        self.assertEqual("".join(chunks), text)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 70)
+        # All non-final chunks should split cleanly at a line ending.
+        for chunk in chunks[:-1]:
+            self.assertTrue(chunk.endswith("\n"), f"Expected newline split: {chunk!r}")
+
+    def test_long_unclosed_fence_opening_line_without_newline(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=25)
+        text = "```" + "x" * 60
+        meta = chunker.push_with_meta(text)
+        meta.extend(chunker.flush_with_meta())
+
+        self.assertFalse(meta[0][1])
+        self.assertTrue(meta[1][1])
+        self.assertTrue(chunker.in_code_fence)
+        self.assertEqual("".join(c for c, _ in meta), text)
+
+
 if __name__ == "__main__":
     unittest.main()

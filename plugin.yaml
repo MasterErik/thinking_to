@@ -17,6 +17,10 @@ provides_hooks:
   - on_stream_delta
   - on_stream_end
   - on_session_end
+  - pre_llm_call
+
+provides_tools:
+  - set_thinking_language
 
 config_schema:
   enabled:
@@ -26,15 +30,15 @@ config_schema:
   target_language:
     type: string
     default: "ru"
-    description: "Target language code or name for translated reasoning (e.g. ru, uk, de)."
+    description: "Target language code for translated reasoning (e.g. ru, en, uk, de, pt-BR)."
   mode:
     type: string
     default: "observer"
     description: "Integration mode: observer (external plugin using on_stream_* hooks)."
-  provider_base_url:
+  translator_url:
     type: string
     default: ""
-    description: "Optional OpenAI-compatible base URL for direct HTTP requests (empty uses Hermes ctx.llm auxiliary task 'thinking_to')."
+    description: "Required OpenAI-compatible endpoint URL for the translator model (e.g. https://openrouter.ai/api/v1 or http://127.0.0.1:8080/v1)."
   translator_model:
     type: string
     default: "openai/gpt-oss-120b"
@@ -47,10 +51,6 @@ config_schema:
     type: string
     default: "none"
     description: "Reasoning effort sent to the translator model ('none' disables reasoning to prevent recursion)."
-  skip_if_target_script_ratio:
-    type: number
-    default: 0.35
-    description: "Skip translation when non-code text already meets this target-script letter ratio."
   buffer_min_chars:
     type: integer
     default: 120
