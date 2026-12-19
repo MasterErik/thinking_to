@@ -384,6 +384,8 @@ class Translator:
             )
         self.config = config
         self._pool = _ConnectionPool()
+        self._rejected_lock = threading.Lock()
+        self._rejected_reasoning_keys: dict[tuple[str, str], set[str]] = {}
 
     def close(self) -> None:
         """Close all pooled HTTP(S) keep-alive connections across all threads."""
@@ -661,6 +663,14 @@ class Translator:
             payload, added_reasoning_keys = self._build_payload_with_meta(
                 text, target_language=lang
             )
+            cache_key = (endpoint, self.config.model)
+            with self._rejected_lock:
+                cached_rejected = set(self._rejected_reasoning_keys.get(cache_key, ()))
+            if cached_rejected:
+                for key in cached_rejected:
+                    payload.pop(key, None)
+                added_reasoning_keys -= cached_rejected
+
             headers = self._build_headers()
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
@@ -668,17 +678,27 @@ class Translator:
                 endpoint, body, headers, self.config.timeout_s
             )
 
-            # Single soft retry without reasoning_effort/reasoning on HTTP 400 rejection
-            if status == 400 and added_reasoning_keys:
+            # Retry sequentially while HTTP 400 rejects reasoning parameters (e.g. Groq
+            # rejects `reasoning` first, then `reasoning_effort: "none"`).
+            # Always terminates because each retry strictly removes >= 1 key.
+            while status == 400 and added_reasoning_keys:
                 detail = _format_error_detail(raw_bytes)
                 retry_payload = _strip_rejected_reasoning_params(
                     payload, detail, added_reasoning_keys
                 )
-                if retry_payload is not None:
-                    retry_body = json.dumps(retry_payload, ensure_ascii=False).encode("utf-8")
-                    status, reason, raw_bytes = self._send_http_post(
-                        endpoint, retry_body, headers, self.config.timeout_s
-                    )
+                if retry_payload is None:
+                    break
+                dropped = added_reasoning_keys - set(retry_payload.keys())
+                if not dropped:
+                    break
+                with self._rejected_lock:
+                    self._rejected_reasoning_keys.setdefault(cache_key, set()).update(dropped)
+                payload = retry_payload
+                added_reasoning_keys -= dropped
+                retry_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                status, reason, raw_bytes = self._send_http_post(
+                    endpoint, retry_body, headers, self.config.timeout_s
+                )
 
             if status < 200 or status >= 300:
                 detail = _format_error_detail(raw_bytes)

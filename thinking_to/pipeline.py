@@ -69,6 +69,14 @@ class _PipelineConfig:
     translator: Any
 
 
+@dataclass(frozen=True, slots=True)
+class _QueuedChunk:
+    """Chunk text paired with the ``target_language`` captured when enqueued."""
+
+    text: str
+    target_language: str
+
+
 class _StreamState:
     """Mutable per-stream state isolated by ``(hermes_home_key, session_id, stream_id)``."""
 
@@ -77,13 +85,15 @@ class _StreamState:
         key: StreamKey,
         chunker: ReasoningChunker,
         now_ms: float,
+        target_language: str,
     ) -> None:
         self.key = key
         self.chunker = chunker
         self.last_activity_ms = now_ms
+        self.target_language = target_language
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
-        self.queue: deque[str] = deque()
+        self.queue: deque[_QueuedChunk] = deque()
         self.closed = False
         self.worker: Optional[threading.Thread] = None
         self.worker_started = False
@@ -220,6 +230,7 @@ class ReasoningPipeline:
                     key=key,
                     chunker=self._new_chunker(settings),
                     now_ms=now_ms,
+                    target_language=settings.target_language,
                 )
                 self._streams[key] = state
             return state
@@ -237,7 +248,7 @@ class ReasoningPipeline:
 
     def _worker_loop(self, state: _StreamState) -> None:
         while True:
-            chunk: Optional[str] = None
+            item: Optional[_QueuedChunk] = None
             with state.cond:
                 while not state.queue:
                     if state.closed:
@@ -256,7 +267,9 @@ class ReasoningPipeline:
                         if elapsed_ms >= flush_idle_ms:
                             flushed = state.chunker.flush()
                             for part in flushed:
-                                state.queue.append(part)
+                                state.queue.append(
+                                    _QueuedChunk(text=part, target_language=state.target_language)
+                                )
                             if state.queue:
                                 break
                         remaining_ms = max(1.0, flush_idle_ms - elapsed_ms)
@@ -269,24 +282,35 @@ class ReasoningPipeline:
                         return
 
                 if state.queue:
-                    chunk = state.queue.popleft()
+                    item = state.queue.popleft()
 
-            if chunk is None:
+            if item is None:
                 continue
 
             try:
-                self._process_chunk(state.key, chunk)
+                self._process_chunk(
+                    state.key,
+                    item.text,
+                    target_language=item.target_language,
+                )
             except Exception:
                 # Observer worker must keep draining subsequent FIFO items.
                 pass
 
-    def _process_chunk(self, key: StreamKey, chunk: str) -> TranslationResult:
+    def _process_chunk(
+        self,
+        key: StreamKey,
+        chunk: str,
+        *,
+        target_language: Optional[str] = None,
+    ) -> TranslationResult:
         home_key, session_id, stream_id = key
         cfg_snap = self._get_config()
         cfg = cfg_snap.settings
         translator = cfg_snap.translator
+        lang = target_language if target_language is not None else cfg.target_language
 
-        if not chunk.strip() or _is_english_target(cfg.target_language):
+        if not chunk.strip() or _is_english_target(lang):
             result = TranslationResult(
                 text=chunk,
                 original_text=chunk,
@@ -294,7 +318,7 @@ class ReasoningPipeline:
                 latency_ms=0.0,
                 error=None,
                 model=cfg.translator_model,
-                target_language=cfg.target_language,
+                target_language=lang,
                 skipped=True,
             )
             with self._stats_lock:
@@ -303,7 +327,7 @@ class ReasoningPipeline:
             try:
                 result = translator.translate(
                     chunk,
-                    target_language=cfg.target_language,
+                    target_language=lang,
                 )
             except Exception as exc:
                 with self._stats_lock:
@@ -319,7 +343,7 @@ class ReasoningPipeline:
                     latency_ms=0.0,
                     error=str(exc),
                     model=cfg.translator_model,
-                    target_language=cfg.target_language,
+                    target_language=lang,
                     skipped=False,
                 )
             else:
@@ -338,7 +362,7 @@ class ReasoningPipeline:
                 session_id=session_id,
                 stream_id=stream_id,
                 hermes_home_key=home_key,
-                target_language=cfg.target_language,
+                target_language=lang,
                 model=result.model or cfg.translator_model,
                 original_len=len(chunk),
                 fallback=result.fallback,
@@ -352,7 +376,7 @@ class ReasoningPipeline:
                 stream_id=stream_id,
                 hermes_home_key=home_key,
                 write_live_log=cfg.write_live_log,
-                target_language=cfg.target_language,
+                target_language=lang,
                 fallback=result.fallback,
                 skipped=result.skipped,
             )
@@ -385,6 +409,7 @@ class ReasoningPipeline:
                 key=key,
                 chunker=self._new_chunker(cfg),
                 now_ms=now_ms,
+                target_language=cfg.target_language,
             )
 
         if old_state is not None:
@@ -415,11 +440,14 @@ class ReasoningPipeline:
             if state.closed:
                 return
             state.last_activity_ms = now_ms
+            state.target_language = cfg.target_language
             chunks = state.chunker.push(delta, now_ms=now_ms)
             if chunks:
                 self._ensure_worker_started(state)
                 for chunk in chunks:
-                    state.queue.append(chunk)
+                    state.queue.append(
+                        _QueuedChunk(text=chunk, target_language=state.target_language)
+                    )
                 state.cond.notify_all()
             elif cfg.flush_idle_ms > 0 and not state.chunker.is_empty:
                 # Start worker if not yet running so idle timeout can flush and self-terminate.
@@ -496,7 +524,9 @@ class ReasoningPipeline:
                     if flushed:
                         self._ensure_worker_started(state)
                         for chunk in flushed:
-                            state.queue.append(chunk)
+                            state.queue.append(
+                                _QueuedChunk(text=chunk, target_language=state.target_language)
+                            )
                         flushed_count += len(flushed)
                         state.cond.notify_all()
         return flushed_count
@@ -534,7 +564,9 @@ class ReasoningPipeline:
                 if tail:
                     self._ensure_worker_started(state)
                     for chunk in tail:
-                        state.queue.append(chunk)
+                        state.queue.append(
+                            _QueuedChunk(text=chunk, target_language=state.target_language)
+                        )
             state.closed = True
             state.cond.notify_all()
             worker = state.worker
@@ -585,7 +617,17 @@ class ReasoningPipeline:
             else:
                 new_settings = old_cfg.settings
 
-            if not self._external_translator:
+            old_s = old_cfg.settings
+            same_transport = (
+                llm_client is _UNSET
+                and old_s.translator_url == new_settings.translator_url
+                and old_s.translator_model == new_settings.translator_model
+                and old_s.api_key == new_settings.api_key
+                and old_s.timeout_s == new_settings.timeout_s
+                and old_s.reasoning_effort == new_settings.reasoning_effort
+                and old_s.preserve_original_on_error == new_settings.preserve_original_on_error
+            )
+            if not self._external_translator and not same_transport:
                 new_translator = self._build_translator(
                     new_settings,
                     llm_client=self._llm_client,
@@ -594,7 +636,9 @@ class ReasoningPipeline:
                     self._retired_translators.append(old_cfg.translator)
             else:
                 new_translator = old_cfg.translator
-                if isinstance(new_translator, Translator):
+                if isinstance(new_translator, Translator) and (
+                    self._external_translator or not same_transport
+                ):
                     new_translator.config.target_language = new_settings.target_language
                     new_translator.config.timeout_s = new_settings.timeout_s
                     new_translator.config.preserve_original_on_error = (

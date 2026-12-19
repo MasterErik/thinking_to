@@ -445,6 +445,50 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertEqual(len(self.state.requests), 1)
         self.assertIn("400", res2.error or "")
 
+    def test_http_400_sequential_reasoning_rejections_and_cache(self) -> None:
+        """Simulates Groq rejecting `reasoning` first, then `reasoning_effort: 'none'`."""
+
+        def groq_style(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning" in rec["body"]:
+                err = json.dumps(
+                    {"error": {"message": "property 'reasoning' is unsupported"}}
+                ).encode("utf-8")
+                _send_json(handler, 400, err)
+                return
+            if rec["body"].get("reasoning_effort") == "none":
+                err = json.dumps(
+                    {
+                        "error": {
+                            "message": "`reasoning_effort` must be one of `low`, `medium`, or `high`"
+                        }
+                    }
+                ).encode("utf-8")
+                _send_json(handler, 400, err)
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "OK Groq-style."}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(groq_style)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            reasoning_effort="none",
+        ) as translator:
+            res1 = translator.translate("First chunk.")
+            self.assertFalse(res1.fallback)
+            self.assertEqual(res1.text, "OK Groq-style.")
+            self.assertEqual(len(self.state.requests), 3)
+
+            res2 = translator.translate("Second chunk.")
+            self.assertFalse(res2.fallback)
+            self.assertEqual(res2.text, "OK Groq-style.")
+            # Cached rejected keys: only 1 request on second chunk
+            self.assertEqual(len(self.state.requests), 4)
+            self.assertNotIn("reasoning", self.state.requests[3]["body"])
+            self.assertNotIn("reasoning_effort", self.state.requests[3]["body"])
+
     def test_url_without_v1_and_no_api_key(self) -> None:
         with Translator(
             translator_url=self.base_url,

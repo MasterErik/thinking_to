@@ -685,6 +685,67 @@ class TestContextVarPropagation(unittest.TestCase):
             else:
                 sys.modules["agent.memory_provider"] = prev_mp
 
+    def test_enqueued_chunk_keeps_target_language_across_switch(self) -> None:
+        seen_langs: list[str] = []
+        release_first = threading.Event()
+        first_entered = threading.Event()
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            seen_langs.append(lang)
+            if len(seen_langs) == 1:
+                first_entered.set()
+                release_first.wait(timeout=2.0)
+            return TranslationResult(text=f"[{lang}] {text}", original_text=text, target_language=lang)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(target_language="ru", buffer_min_chars=10, buffer_max_chars=200),
+                translator=_StubTranslator(handle),
+                store=store,
+            )
+            try:
+                pipeline.push_delta("First sentence. ", session_id="s1", stream_id="t1")
+                self.assertTrue(first_entered.wait(timeout=2.0))
+                # Enqueue second chunk while language is still "ru"
+                pipeline.push_delta("Second sentence. ", session_id="s1", stream_id="t1")
+                # Flip global language to "en" before second chunk runs
+                pipeline.update_settings(target_language="en")
+                # Next stream starts under "en" and should skip
+                pipeline.push_delta("Third sentence. ", session_id="s1", stream_id="t2")
+                release_first.set()
+                pipeline.end_stream("s1", "t1", wait=True)
+                pipeline.end_stream("s1", "t2", wait=True)
+
+                self.assertEqual(seen_langs, ["ru", "ru"])
+                stats = pipeline.get_stats()
+                self.assertEqual(stats["translated_chunks"], 2)
+                self.assertEqual(stats["skipped_chunks"], 1)
+            finally:
+                pipeline.shutdown()
+
+    def test_update_settings_reuses_translator_when_only_language_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    translator_url="https://example.invalid/v1",
+                    target_language="ru",
+                ),
+                store=store,
+            )
+            try:
+                initial_translator = pipeline._get_config().translator
+                pipeline.update_settings(target_language="uk")
+                self.assertIs(pipeline._get_config().translator, initial_translator)
+                self.assertEqual(pipeline._retired_translators, [])
+
+                pipeline.update_settings(translator_model="other-model")
+                self.assertIsNot(pipeline._get_config().translator, initial_translator)
+                self.assertEqual(pipeline._retired_translators, [initial_translator])
+            finally:
+                pipeline.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
