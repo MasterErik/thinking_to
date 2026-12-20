@@ -1,17 +1,23 @@
-"""Unit tests for thinking_to.translator using a local HTTP/1.1 mock server."""
+"""Unit tests for thinking_to.translator using local HTTP/1.1 mock servers."""
 
 from __future__ import annotations
 
+import base64
+import http.client
 import json
 import socket
 import threading
+import time
 import unittest
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
+from unittest import mock
 
+import thinking_to.translator as translator_mod
 from thinking_to.translator import (
-    DEFAULT_AUXILIARY_TASK,
+    DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S,
+    DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+    DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_REASONING_DISABLED_MODE,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_TEMPERATURE,
@@ -20,6 +26,7 @@ from thinking_to.translator import (
     Translator,
     TranslatorConfig,
     TranslatorError,
+    _strip_outer_text_tag,
     build_system_prompt,
     normalize_chat_completions_url,
 )
@@ -61,6 +68,12 @@ def _send_json(
             handler.send_header(key, value)
     handler.end_headers()
     handler.wfile.write(payload)
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Expected when client closes early on timeout or max_response_bytes cap
+        return
 
 
 def _make_handler(state: _MockServerState) -> type[BaseHTTPRequestHandler]:
@@ -202,11 +215,17 @@ class TestUrlNormalization(unittest.TestCase):
 
 
 class TestSystemPromptAndDefaults(unittest.TestCase):
-    def test_defaults(self) -> None:
+    def test_defaults_and_removed_dead_auxiliary_symbols(self) -> None:
         self.assertEqual(DEFAULT_TIMEOUT_S, 6.0)
         self.assertEqual(DEFAULT_TEMPERATURE, 0.1)
         self.assertEqual(DEFAULT_REASONING_EFFORT, "none")
         self.assertEqual(DEFAULT_REASONING_DISABLED_MODE, "auto")
+        self.assertEqual(DEFAULT_MAX_RESPONSE_BYTES, 2 * 1024 * 1024)
+        self.assertEqual(DEFAULT_CIRCUIT_BREAKER_THRESHOLD, 3)
+        self.assertEqual(DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S, 30.0)
+        self.assertFalse(hasattr(translator_mod, "DEFAULT_AUXILIARY_TASK"))
+        self.assertNotIn("llm_client", TranslatorConfig.__slots__)
+        self.assertNotIn("auxiliary_task", TranslatorConfig.__slots__)
 
     def test_api_key_excluded_from_repr(self) -> None:
         cfg = TranslatorConfig(
@@ -230,6 +249,90 @@ class TestSystemPromptAndDefaults(unittest.TestCase):
         self.assertIn("JSON keys", prompt)
         self.assertIn("code blocks", prompt)
 
+    def test_strip_outer_text_tag_safety(self) -> None:
+        self.assertEqual(_strip_outer_text_tag("<text>\nПривет\n</text>"), "Привет")
+        self.assertEqual(_strip_outer_text_tag("  <TEXT>Привет</TEXT>  "), "Привет")
+        self.assertEqual(
+            _strip_outer_text_tag("<text>\n    return x + 1\n</text>"),
+            "    return x + 1",
+        )
+        # Must NOT corrupt multiple <text> blocks in a single response!
+        multi = "<text>A</text> and <text>B</text>"
+        self.assertEqual(_strip_outer_text_tag(multi), multi)
+        # Empty tag body must not strip to empty string
+        self.assertEqual(_strip_outer_text_tag("<text>   </text>"), "<text>   </text>")
+        # Custom collision-free tag stripping
+        self.assertEqual(
+            _strip_outer_text_tag(
+                "<source_text_abcd1234>\nПривет <text>x</text>\n</source_text_abcd1234>",
+                tag="source_text_abcd1234",
+            ),
+            "Привет <text>x</text>",
+        )
+
+    def test_build_payload_collision_free_tag_context_code_fence_and_max_tokens(self) -> None:
+        t = Translator(
+            translator_url="https://api.example.com/v1",
+            model="openai/gpt-oss-120b",
+            target_language="ru",
+        )
+
+        # Collision-free tag when source text contains <text> or </text>
+        source_with_tag = "The XML element <text>hello</text> should stay intact."
+        payload = t.build_payload(source_with_tag)
+        sys_msg = payload["messages"][0]["content"]
+        user_msg = payload["messages"][1]["content"]
+        self.assertIn("source_text_", sys_msg)
+        self.assertNotIn("<text>...</text>", sys_msg)
+        self.assertTrue(user_msg.startswith("<source_text_"))
+        self.assertIn(source_with_tag, user_msg)
+        # Opening tag in user message matches closing tag and appears in system prompt
+        open_tag = user_msg.splitlines()[0].strip("<>")
+        self.assertIn(f"<{open_tag}>...</{open_tag}>", sys_msg)
+        self.assertTrue(user_msg.endswith(f"</{open_tag}>"))
+
+        # Context + in_code_fence
+        payload_ctx = t.build_payload(
+            "    return x * 2",
+            context="Previously we checked compute().",
+            in_code_fence=True,
+        )
+        sys_ctx = payload_ctx["messages"][0]["content"]
+        user_ctx = payload_ctx["messages"][1]["content"]
+        self.assertIn("<context>...</context>", sys_ctx)
+        self.assertIn("continuity", sys_ctx.lower())
+        self.assertIn("open fenced code block", sys_ctx.lower())
+        self.assertIn("indentation", sys_ctx.lower())
+        self.assertTrue(
+            user_ctx.startswith("<context>\nPreviously we checked compute().\n</context>\n\n<text>\n")
+        )
+        self.assertTrue(user_ctx.endswith("    return x * 2\n</text>"))
+
+        # Blank context is ignored
+        payload_blank_ctx = t.build_payload("Short check.", context="   \n  ")
+        self.assertNotIn("<context>", payload_blank_ctx["messages"][0]["content"])
+        self.assertNotIn("<context>", payload_blank_ctx["messages"][1]["content"])
+
+        # max_tokens auto-cap defaults: min 256, len*3 in middle, max 4096
+        self.assertEqual(t.build_payload("Hi")["max_tokens"], 256)
+        self.assertEqual(t.build_payload("x" * 500)["max_tokens"], 1500)
+        self.assertEqual(t.build_payload("x" * 3000)["max_tokens"], 4096)
+
+        # Explicit max_tokens positive vs 0 (disabled)
+        t_explicit = Translator(
+            translator_url="https://api.example.com/v1",
+            model="openai/gpt-oss-120b",
+            max_tokens=512,
+        )
+        self.assertEqual(t_explicit.build_payload("Hi")["max_tokens"], 512)
+
+        t_uncapped = Translator(
+            translator_url="https://api.example.com/v1",
+            model="openai/gpt-oss-120b",
+            max_tokens=0,
+        )
+        self.assertNotIn("max_tokens", t_uncapped.build_payload("Hi"))
+
 
 class TestTranslatorHttpMock(unittest.TestCase):
     server: ThreadingHTTPServer
@@ -241,7 +344,7 @@ class TestTranslatorHttpMock(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.state = _MockServerState()
         handler_cls = _make_handler(cls.state)
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        cls.server = _QuietThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
         host, port = cls.server.server_address
         cls.base_url = f"http://{host}:{port}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -255,6 +358,10 @@ class TestTranslatorHttpMock(unittest.TestCase):
 
     def setUp(self) -> None:
         self.state.reset()
+        # Isolate tests from any host OS/environment proxy settings
+        proxy_patcher = mock.patch("urllib.request.getproxies", return_value={})
+        proxy_patcher.start()
+        self.addCleanup(proxy_patcher.stop)
 
     def test_normal_translation_and_payload_fields(self) -> None:
         with Translator(
@@ -283,30 +390,24 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertEqual(req["path"], "/v1/chat/completions")
         self.assertEqual(req["headers"].get("authorization"), "Bearer test-secret-key")
         self.assertEqual(req["headers"].get("content-type"), "application/json")
-        self.assertEqual(req["headers"].get("connection"), "close")
+        self.assertEqual(req["headers"].get("connection"), "keep-alive")
 
         body = req["body"]
         self.assertEqual(body["model"], "openai/gpt-oss-120b")
         self.assertEqual(body["temperature"], 0.1)
         self.assertIs(body["stream"], False)
+        self.assertEqual(body["max_tokens"], 256)
         self.assertEqual(body["reasoning_effort"], "none")
         self.assertEqual(body["reasoning"], {"enabled": False})
         self.assertEqual(len(body["messages"]), 2)
         self.assertEqual(body["messages"][0]["role"], "system")
         self.assertIn("ru", body["messages"][0]["content"])
         self.assertIn("<text>...</text>", body["messages"][0]["content"])
-        self.assertEqual(body["messages"][1], {"role": "user", "content": f"<text>\n{source}\n</text>"})
+        self.assertEqual(
+            body["messages"][1], {"role": "user", "content": f"<text>\n{source}\n</text>"}
+        )
 
-    def test_single_shot_http_uses_connection_close_and_strips_echoed_text_tag(self) -> None:
-        def echo_tag_handler(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
-            raw = rec["body"]["messages"][1]["content"]
-            # Echo wrapped <text>...</text> tags to verify outer tag stripping
-            body = json.dumps(
-                {"choices": [{"message": {"role": "assistant", "content": f"<text>\nПеревод: {raw}\n</text>"}}]}
-            ).encode("utf-8")
-            _send_json(handler, 200, body)
-
-        self.state.reset(echo_tag_handler)
+    def test_keep_alive_reuse_thread_isolation_and_close(self) -> None:
         with Translator(
             translator_url=f"{self.base_url}/v1",
             model="openai/gpt-oss-120b",
@@ -315,12 +416,357 @@ class TestTranslatorHttpMock(unittest.TestCase):
             r2 = translator.translate("Second chunk.")
             self.assertFalse(r1.fallback)
             self.assertFalse(r2.fallback)
-            self.assertEqual(self.state.requests[0]["headers"].get("connection"), "close")
-            self.assertEqual(self.state.requests[1]["headers"].get("connection"), "close")
-            self.assertTrue(r1.text.startswith("Перевод: "))
-            self.assertFalse(r1.text.startswith("<text>"))
+            self.assertEqual(self.state.requests[0]["headers"].get("connection"), "keep-alive")
+            self.assertEqual(self.state.requests[1]["headers"].get("connection"), "keep-alive")
+            # Same thread reuses the same TCP connection (identical client ephemeral port)
+            self.assertEqual(self.state.client_ports[0], self.state.client_ports[1])
+            self.assertEqual(translator._pool.idle_count(), 1)
+
+            # Another thread gets its own thread-local connection and reuses it
+            worker_ports: list[int] = []
+
+            def worker() -> None:
+                before = len(self.state.client_ports)
+                res_a = translator.translate("Worker chunk A.")
+                res_b = translator.translate("Worker chunk B.")
+                self.assertFalse(res_a.fallback)
+                self.assertFalse(res_b.fallback)
+                with self.state.lock:
+                    worker_ports.extend(self.state.client_ports[before:])
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=3.0)
+            self.assertEqual(len(worker_ports), 2)
+            self.assertEqual(worker_ports[0], worker_ports[1])
+            self.assertNotEqual(worker_ports[0], self.state.client_ports[0])
+
+            # close() closes all tracked connections across all threads
+            translator.close()
+            self.assertEqual(translator._pool.idle_count(), 0)
+
+            # Subsequent call cleanly opens a brand-new connection
+            r3 = translator.translate("After close.")
+            self.assertFalse(r3.fallback)
+            self.assertNotEqual(self.state.client_ports[-1], self.state.client_ports[0])
+
+    def test_stale_keep_alive_transparent_reconnect_on_server_close(self) -> None:
+        call_count = 0
+
+        def close_after_first(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            nonlocal call_count
+            call_count += 1
+            body = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": f"OK #{call_count}"}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, body)
+            if call_count == 1:
+                # Silently sever the TCP connection without sending Connection: close
+                handler.close_connection = True
+
+        self.state.reset(close_after_first)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+        ) as translator:
+            r1 = translator.translate("First chunk.")
+            self.assertFalse(r1.fallback)
+            self.assertEqual(r1.text, "OK #1")
+            # Give server loop a brief moment to close the socket after flushing response
+            time.sleep(0.05)
+
+            r2 = translator.translate("Second chunk after silent server close.")
+            self.assertFalse(r2.fallback)
+            self.assertEqual(r2.text, "OK #2")
             self.assertEqual(len(self.state.client_ports), 2)
             self.assertNotEqual(self.state.client_ports[0], self.state.client_ports[1])
+
+    def test_stale_keep_alive_retries_once_for_all_stale_error_types(self) -> None:
+        stale_errors: list[BaseException] = [
+            http.client.RemoteDisconnected("peer closed"),
+            ConnectionResetError("connection reset by peer"),
+            BrokenPipeError("broken pipe"),
+            http.client.BadStatusLine("''"),
+        ]
+        for err in stale_errors:
+            with self.subTest(exc_type=type(err).__name__):
+                self.state.reset()
+                with Translator(
+                    translator_url=f"{self.base_url}/v1",
+                    model="openai/gpt-oss-120b",
+                ) as translator:
+                    # Prime the thread-local keep-alive pool
+                    r1 = translator.translate("Prime pool.")
+                    self.assertFalse(r1.fallback)
+                    self.assertEqual(len(self.state.requests), 1)
+
+                    # Inject stale error on the reused connection's next request()
+                    bucket = translator._pool._get_bucket()
+                    key = next(iter(bucket.conns.keys()))
+                    reused_conn, _ = bucket.conns[key]
+                    reused_conn.request = mock.Mock(side_effect=err)  # type: ignore[method-assign]
+
+                    r2 = translator.translate("Should reconnect cleanly.")
+                    self.assertFalse(r2.fallback, f"Unexpected fallback: {r2.error}")
+                    self.assertEqual(len(self.state.requests), 2)
+                    self.assertNotEqual(self.state.client_ports[0], self.state.client_ports[1])
+
+    def test_echoed_outer_tag_stripping_and_collision_free_roundtrip(self) -> None:
+        def echo_handler(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            user_msg = rec["body"]["messages"][1]["content"]
+            first_line = user_msg.splitlines()[0].strip()
+            tag = first_line.strip("<>")
+            inner_lines = user_msg.splitlines()[1:-1]
+            inner = "\n".join(inner_lines)
+            # Echo back wrapped in the same tag
+            content = f"<{tag}>\nПеревод: {inner}\n</{tag}>"
+            body = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": content}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, body)
+
+        self.state.reset(echo_handler)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+        ) as translator:
+            r1 = translator.translate("Simple text.")
+            self.assertFalse(r1.fallback)
+            self.assertEqual(r1.text, "Перевод: Simple text.")
+
+            # Source containing <text>...</text> uses collision-free tag and strips only outer tag
+            r2 = translator.translate("Keep <text>A</text> and <text>B</text>.")
+            self.assertFalse(r2.fallback)
+            self.assertEqual(r2.text, "Перевод: Keep <text>A</text> and <text>B</text>.")
+
+        # Model responding with multiple <text> tags must NOT be corrupted
+        def multi_tag_response(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            body = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "<text>A</text> and <text>B</text>",
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            _send_json(handler, 200, body)
+
+        self.state.reset(multi_tag_response)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+        ) as translator:
+            r3 = translator.translate("A and B")
+            self.assertFalse(r3.fallback)
+            self.assertEqual(r3.text, "<text>A</text> and <text>B</text>")
+
+    def test_translate_sends_context_and_in_code_fence_instructions(self) -> None:
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            target_language="ru",
+        ) as translator:
+            res = translator.translate(
+                "    return total",
+                context="Computing the sum in helper().",
+                in_code_fence=True,
+            )
+        self.assertFalse(res.fallback)
+        self.assertEqual(len(self.state.requests), 1)
+        msgs = self.state.requests[0]["body"]["messages"]
+        self.assertIn("<context>...</context>", msgs[0]["content"])
+        self.assertIn("open fenced code block", msgs[0]["content"].lower())
+        self.assertEqual(
+            msgs[1]["content"],
+            "<context>\nComputing the sum in helper().\n</context>\n\n<text>\n    return total\n</text>",
+        )
+
+    def test_http_proxy_and_no_proxy_bypass(self) -> None:
+        # Our mock server acts as an HTTP proxy receiving absolute-URI POSTs
+        with mock.patch(
+            "urllib.request.getproxies",
+            return_value={"http": f"http://alice:s3cr3t@127.0.0.1:{self.server.server_address[1]}"},
+        ):
+            with Translator(
+                translator_url="http://upstream.example.invalid:9999/v1",
+                model="openai/gpt-oss-120b",
+                api_key="tok-123",
+            ) as translator:
+                res = translator.translate("Testing HTTP proxy.")
+
+        self.assertFalse(res.fallback, f"Unexpected fallback: {res.error}")
+        self.assertEqual(len(self.state.requests), 1)
+        req = self.state.requests[0]
+        self.assertEqual(req["path"], "http://upstream.example.invalid:9999/v1/chat/completions")
+        self.assertEqual(req["headers"].get("host"), "upstream.example.invalid:9999")
+        expected_proxy_auth = "Basic " + base64.b64encode(b"alice:s3cr3t").decode("ascii")
+        self.assertEqual(req["headers"].get("proxy-authorization"), expected_proxy_auth)
+        self.assertEqual(req["headers"].get("authorization"), "Bearer tok-123")
+
+        # no_proxy bypass connects directly to self.base_url instead of a dead proxy port
+        self.state.reset()
+        with mock.patch(
+            "urllib.request.getproxies",
+            return_value={"http": "http://127.0.0.1:1", "no": "127.0.0.1,localhost"},
+        ):
+            with Translator(
+                translator_url=f"{self.base_url}/v1",
+                model="openai/gpt-oss-120b",
+            ) as translator:
+                res_direct = translator.translate("Bypass proxy for localhost.")
+        self.assertFalse(res_direct.fallback)
+        self.assertEqual(len(self.state.requests), 1)
+        self.assertEqual(self.state.requests[0]["path"], "/v1/chat/completions")
+
+    def test_https_proxy_uses_set_tunnel(self) -> None:
+        fake_response = mock.MagicMock()
+        fake_response.status = 200
+        fake_response.reason = "OK"
+        fake_response.will_close = True
+        fake_response.getheader.side_effect = lambda name, default=None: (
+            "close" if name.lower() == "connection" else default
+        )
+        ok_bytes = json.dumps(
+            {"choices": [{"message": {"role": "assistant", "content": "Туннель OK"}}]}
+        ).encode("utf-8")
+        fake_response.read.side_effect = [ok_bytes, b""]
+
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = mock.MagicMock()
+        fake_conn.getresponse.return_value = fake_response
+
+        with (
+            mock.patch(
+                "urllib.request.getproxies",
+                return_value={"https": "http://user:pw@proxy.local:8443"},
+            ),
+            mock.patch("http.client.HTTPSConnection", return_value=fake_conn) as https_cls,
+        ):
+            with Translator(
+                translator_url="https://api.example.com/v1",
+                model="openai/gpt-oss-120b",
+            ) as translator:
+                res = translator.translate("Tunnel check.")
+
+        self.assertFalse(res.fallback, f"Unexpected fallback: {res.error}")
+        self.assertEqual(res.text, "Туннель OK")
+        https_cls.assert_called_once()
+        args, _kwargs = https_cls.call_args
+        self.assertEqual(args[:2], ("proxy.local", 8443))
+        expected_auth = "Basic " + base64.b64encode(b"user:pw").decode("ascii")
+        fake_conn.set_tunnel.assert_called_once_with(
+            "api.example.com", 443, headers={"Proxy-Authorization": expected_auth}
+        )
+
+    def test_redirect_307_308_same_origin_cross_origin_and_hop_limit(self) -> None:
+        # Spin up a second local server on a different port to test cross-origin Auth stripping
+        state2 = _MockServerState()
+        server2 = _QuietThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state2))
+        host2, port2 = server2.server_address
+        base_url2 = f"http://{host2}:{port2}"
+        thread2 = threading.Thread(target=server2.serve_forever, daemon=True)
+        thread2.start()
+        try:
+            # 1) Same-origin 307 preserves Authorization
+            def same_origin_307(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+                if rec["path"] == "/v1/chat/completions":
+                    _send_json(
+                        handler,
+                        307,
+                        b"",
+                        extra_headers={"Location": "/v2/chat/completions"},
+                    )
+                    return
+                ok = json.dumps(
+                    {"choices": [{"message": {"role": "assistant", "content": "Same-origin OK"}}]}
+                ).encode("utf-8")
+                _send_json(handler, 200, ok)
+
+            self.state.reset(same_origin_307)
+            with Translator(
+                translator_url=f"{self.base_url}/v1",
+                model="openai/gpt-oss-120b",
+                api_key="secret-token",
+            ) as translator:
+                r1 = translator.translate("Same origin redirect.")
+            self.assertFalse(r1.fallback)
+            self.assertEqual(r1.text, "Same-origin OK")
+            self.assertEqual(len(self.state.requests), 2)
+            self.assertEqual(self.state.requests[0]["headers"].get("authorization"), "Bearer secret-token")
+            self.assertEqual(self.state.requests[1]["headers"].get("authorization"), "Bearer secret-token")
+
+            # 2) Cross-origin 308 strips Authorization while preserving POST body
+            def cross_origin_308(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+                _send_json(
+                    handler,
+                    308,
+                    b"",
+                    extra_headers={"Location": f"{base_url2}/v1/chat/completions"},
+                )
+
+            self.state.reset(cross_origin_308)
+            state2.reset()
+            with Translator(
+                translator_url=f"{self.base_url}/v1",
+                model="openai/gpt-oss-120b",
+                api_key="secret-token",
+            ) as translator:
+                r2 = translator.translate("Cross origin redirect.")
+            self.assertFalse(r2.fallback)
+            self.assertEqual(len(self.state.requests), 1)
+            self.assertEqual(len(state2.requests), 1)
+            self.assertEqual(self.state.requests[0]["headers"].get("authorization"), "Bearer secret-token")
+            self.assertNotIn("authorization", state2.requests[0]["headers"])
+            self.assertEqual(state2.requests[0]["body"]["model"], "openai/gpt-oss-120b")
+
+            # 3) Max 2 redirect hops: 3rd redirect stops and fails with HTTP 307
+            def endless_307(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+                _send_json(
+                    handler,
+                    307,
+                    b"still redirecting",
+                    extra_headers={"Location": rec["path"]},
+                )
+
+            self.state.reset(endless_307)
+            with Translator(
+                translator_url=f"{self.base_url}/v1",
+                model="openai/gpt-oss-120b",
+                preserve_original_on_error=True,
+            ) as translator:
+                r3 = translator.translate("Redirect loop test.")
+            self.assertTrue(r3.fallback)
+            self.assertIn("307", r3.error or "")
+            # Initial request + 2 redirect hops = 3 total requests
+            self.assertEqual(len(self.state.requests), 3)
+
+            # 4) Non-307/308 redirects (e.g. 302) are NOT followed
+            def redirect_302(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+                _send_json(
+                    handler,
+                    302,
+                    b"found",
+                    extra_headers={"Location": "/v2/chat/completions"},
+                )
+
+            self.state.reset(redirect_302)
+            with Translator(
+                translator_url=f"{self.base_url}/v1",
+                model="openai/gpt-oss-120b",
+                preserve_original_on_error=True,
+            ) as translator:
+                r4 = translator.translate("302 must not redirect.")
+            self.assertTrue(r4.fallback)
+            self.assertIn("302", r4.error or "")
+            self.assertEqual(len(self.state.requests), 1)
+        finally:
+            server2.shutdown()
+            server2.server_close()
+            thread2.join(timeout=2.0)
 
     def test_http_400_retries_once_without_rejected_reasoning_effort(self) -> None:
         def reject_effort(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
@@ -349,6 +795,46 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertIn("reasoning_effort", self.state.requests[0]["body"])
         self.assertNotIn("reasoning_effort", self.state.requests[1]["body"])
         self.assertEqual(self.state.requests[1]["body"]["reasoning"], {"enabled": False})
+
+    def test_http_422_and_long_error_body_over_200_chars_strip_reasoning_params(self) -> None:
+        padding = "x" * 600  # Exceeds 200-char display truncation, stays within 4096-byte inspection
+
+        def reject_422_verbose(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning" in rec["body"] or "reasoning_effort" in rec["body"]:
+                err = json.dumps(
+                    {
+                        "detail": [
+                            {
+                                "type": "extra_forbidden",
+                                "msg": f"{padding} Extra inputs are not permitted for reasoning and reasoning_effort",
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                _send_json(handler, 422, err)
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "OK после 422."}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(reject_422_verbose)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            reasoning_effort="none",
+        ) as translator:
+            res1 = translator.translate("Verbose 422 test.")
+            self.assertFalse(res1.fallback, f"Unexpected fallback: {res1.error}")
+            self.assertEqual(res1.text, "OK после 422.")
+            self.assertEqual(len(self.state.requests), 2)
+            self.assertNotIn("reasoning", self.state.requests[1]["body"])
+            self.assertNotIn("reasoning_effort", self.state.requests[1]["body"])
+
+            # Cached on second call: only 1 request needed
+            res2 = translator.translate("Second chunk after 422 cache.")
+            self.assertFalse(res2.fallback)
+            self.assertEqual(len(self.state.requests), 3)
 
     def test_http_400_retries_once_without_rejected_reasoning_extra_body(self) -> None:
         def reject_reasoning(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
@@ -461,6 +947,249 @@ class TestTranslatorHttpMock(unittest.TestCase):
             self.assertNotIn("reasoning", self.state.requests[3]["body"])
             self.assertNotIn("reasoning_effort", self.state.requests[3]["body"])
 
+    def test_overall_wall_clock_deadline_across_retries(self) -> None:
+        release = threading.Event()
+
+        def slow_400_then_slow_ok(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning" in rec["body"]:
+                time.sleep(0.22)
+                err = json.dumps(
+                    {"error": {"message": "property 'reasoning' is unsupported"}}
+                ).encode("utf-8")
+                _send_json(handler, 400, err)
+                return
+            release.wait(timeout=1.0)
+            try:
+                ok = json.dumps(
+                    {"choices": [{"message": {"role": "assistant", "content": "Too late"}}]}
+                ).encode("utf-8")
+                _send_json(handler, 200, ok)
+            except OSError:
+                pass
+
+        self.state.reset(slow_400_then_slow_ok)
+        translator = Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            timeout_s=0.35,
+            preserve_original_on_error=True,
+        )
+        t0 = time.perf_counter()
+        try:
+            res = translator.translate("Overall deadline test.")
+        finally:
+            release.set()
+            translator.close()
+        elapsed = time.perf_counter() - t0
+
+        self.assertTrue(res.fallback)
+        self.assertIn("timed out", (res.error or "").lower())
+        # Must NOT multiply timeout_s across retries (0.35 * 2 = 0.70s)
+        self.assertLess(elapsed, 0.65)
+
+    def test_max_response_bytes_cap_content_length_and_chunked(self) -> None:
+        # 1) Content-Length exceeds cap
+        def big_cl(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            payload = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "A" * 500}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, payload)
+
+        self.state.reset(big_cl)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            max_response_bytes=128,
+            preserve_original_on_error=True,
+        ) as translator:
+            res = translator.translate("Oversized Content-Length test.")
+        self.assertTrue(res.fallback)
+        self.assertIn("max_response_bytes", res.error or "")
+
+        # 2) Chunked transfer (no Content-Length) exceeds cap and closes connection cleanly
+        def big_chunked(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            body = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "B" * 500}}]}
+            ).encode("utf-8")
+            try:
+                handler.wfile.write(f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n")
+                handler.wfile.flush()
+            except OSError:
+                pass
+
+        self.state.reset(big_chunked)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            max_response_bytes=128,
+            preserve_original_on_error=True,
+        ) as translator:
+            res2 = translator.translate("Oversized chunked test.")
+            self.assertTrue(res2.fallback)
+            self.assertIn("max_response_bytes", res2.error or "")
+            # Pool must not retain the truncated connection
+            self.assertEqual(translator._pool.idle_count(), 0)
+
+    def test_circuit_breaker_opens_fast_fails_probes_and_resets(self) -> None:
+        fail_status = 500
+
+        def flaky(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            if fail_status >= 400:
+                _send_json(handler, fail_status, b'{"error": {"message": "upstream down"}}')
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "Recovered!"}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(flaky)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            circuit_breaker_threshold=2,
+            circuit_breaker_cooldown_s=0.15,
+            preserve_original_on_error=True,
+        ) as translator:
+            self.assertFalse(translator.circuit_open)
+            r1 = translator.translate("Fail 1")
+            self.assertTrue(r1.fallback)
+            self.assertFalse(translator.circuit_open)
+
+            r2 = translator.translate("Fail 2")
+            self.assertTrue(r2.fallback)
+            self.assertTrue(translator.circuit_open)
+            self.assertEqual(len(self.state.requests), 2)
+
+            # While open: zero HTTP calls, immediate Circuit breaker open error
+            r3 = translator.translate("Skipped while open")
+            self.assertTrue(r3.fallback)
+            self.assertIn("Circuit breaker open:", r3.error or "")
+            self.assertEqual(len(self.state.requests), 2)
+
+            # Wait for cooldown -> probe fails -> re-opens circuit
+            time.sleep(0.18)
+            self.assertFalse(translator.circuit_open)
+            r4 = translator.translate("Probe fails")
+            self.assertTrue(r4.fallback)
+            self.assertEqual(len(self.state.requests), 3)
+            self.assertTrue(translator.circuit_open)
+
+            # Wait for cooldown again -> server recovers -> probe succeeds -> resets circuit!
+            fail_status = 200
+            time.sleep(0.18)
+            r5 = translator.translate("Probe succeeds")
+            self.assertFalse(r5.fallback)
+            self.assertEqual(r5.text, "Recovered!")
+            self.assertFalse(translator.circuit_open)
+            self.assertEqual(len(self.state.requests), 4)
+
+    def test_circuit_breaker_auth_401_429_and_strict_mode_raises(self) -> None:
+        for status_code in (401, 403, 429):
+            with self.subTest(status_code=status_code):
+                def err_handler(
+                    handler: BaseHTTPRequestHandler,
+                    _rec: dict[str, Any],
+                    code: int = status_code,
+                ) -> None:
+                    _send_json(handler, code, b'{"error": {"message": "rejected"}}')
+
+                self.state.reset(err_handler)
+                with Translator(
+                    translator_url=f"{self.base_url}/v1",
+                    model="openai/gpt-oss-120b",
+                    circuit_breaker_threshold=2,
+                    circuit_breaker_cooldown_s=5.0,
+                    preserve_original_on_error=False,
+                ) as translator:
+                    with self.assertRaises(TranslatorError):
+                        translator.translate("Attempt 1")
+                    with self.assertRaises(TranslatorError):
+                        translator.translate("Attempt 2")
+                    self.assertTrue(translator.circuit_open)
+                    self.assertEqual(len(self.state.requests), 2)
+
+                    # 3rd call raises immediately without hitting server
+                    with self.assertRaises(TranslatorError) as ctx:
+                        translator.translate("Attempt 3 while open")
+                    self.assertIn("Circuit breaker open:", str(ctx.exception))
+                    self.assertEqual(len(self.state.requests), 2)
+
+    def test_circuit_breaker_opens_on_transport_errors_and_single_probe_concurrency(self) -> None:
+        # 1) Transport errors (connection refused) trip the circuit breaker
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            unused_port = sock.getsockname()[1]
+
+        with Translator(
+            translator_url=f"http://127.0.0.1:{unused_port}",
+            model="openai/gpt-oss-120b",
+            timeout_s=0.5,
+            circuit_breaker_threshold=2,
+            circuit_breaker_cooldown_s=5.0,
+            preserve_original_on_error=True,
+        ) as t_dead:
+            t_dead.translate("Fail 1")
+            self.assertFalse(t_dead.circuit_open)
+            t_dead.translate("Fail 2")
+            self.assertTrue(t_dead.circuit_open)
+            fast = t_dead.translate("Fast fail")
+            self.assertTrue(fast.fallback)
+            self.assertIn("Circuit breaker open:", fast.error or "")
+
+        # 2) Concurrent half-open probe allows only 1 in-flight probe while others fast-fail
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+        should_fail = True
+
+        def gated_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            if should_fail:
+                _send_json(handler, 503, b'{"error": {"message": "unavailable"}}')
+                return
+            probe_entered.set()
+            release_probe.wait(timeout=2.0)
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "Probe OK"}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(gated_handler)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            circuit_breaker_threshold=1,
+            circuit_breaker_cooldown_s=0.1,
+            preserve_original_on_error=True,
+        ) as translator:
+            translator.translate("Trip breaker")
+            self.assertTrue(translator.circuit_open)
+            should_fail = False
+            time.sleep(0.12)
+
+            probe_result: list[TranslationResult] = []
+            probe_thread = threading.Thread(
+                target=lambda: probe_result.append(translator.translate("Probe call"))
+            )
+            probe_thread.start()
+            self.assertTrue(probe_entered.wait(timeout=2.0))
+
+            # Concurrent caller while probe is in flight must fast-fail without hitting server
+            concurrent_res = translator.translate("Concurrent caller")
+            self.assertTrue(concurrent_res.fallback)
+            self.assertIn("Circuit breaker open:", concurrent_res.error or "")
+
+            release_probe.set()
+            probe_thread.join(timeout=2.0)
+            self.assertEqual(len(probe_result), 1)
+            self.assertFalse(probe_result[0].fallback)
+            self.assertEqual(probe_result[0].text, "Probe OK")
+            self.assertFalse(translator.circuit_open)
+            # Total server hits: 1 failing + 1 probe (concurrent caller did not hit server)
+            self.assertEqual(len(self.state.requests), 2)
+
     def test_url_without_v1_and_no_api_key(self) -> None:
         with Translator(
             translator_url=self.base_url,
@@ -474,7 +1203,7 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertEqual(req["path"], "/v1/chat/completions")
         self.assertNotIn("authorization", req["headers"])
 
-    def test_empty_translator_url_without_llm_client_fails_clearly(self) -> None:
+    def test_empty_translator_url_fails_clearly(self) -> None:
         t_open = Translator(
             translator_url="",
             model="openai/gpt-oss-120b",
@@ -687,121 +1416,6 @@ class TestTranslatorHttpMock(unittest.TestCase):
         ) as t_strict:
             with self.assertRaises(TranslatorError):
                 t_strict.translate("Network error strict test.")
-
-
-@dataclass
-class _FakeLlmCompleteResult:
-    text: str
-    provider: str = "custom:current"
-    model: str = "openai/gpt-oss-120b"
-
-
-class _FakeLlmClient:
-    def __init__(self, handler: Callable[[list[dict[str, Any]], dict[str, Any]], Any]) -> None:
-        self._handler = handler
-        self.calls: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
-
-    def complete(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
-        self.calls.append((messages, kwargs))
-        return self._handler(messages, kwargs)
-
-
-class TestTranslatorPluginLlm(unittest.TestCase):
-    def test_uses_ctx_llm_when_translator_url_is_empty(self) -> None:
-        client = _FakeLlmClient(
-            lambda msgs, _kw: _FakeLlmCompleteResult(
-                text=f"[RU] {msgs[1]['content']}",
-                model="aux-resolved-model",
-            )
-        )
-        translator = Translator(
-            TranslatorConfig(
-                translator_url="",
-                model="openai/gpt-oss-120b",
-                target_language="ru",
-                timeout_s=4.5,
-                llm_client=client,
-            )
-        )
-        res = translator.translate("Inspecting `plugin_llm.py` now.")
-        self.assertFalse(res.fallback)
-        self.assertFalse(res.skipped)
-        self.assertIsNone(res.error)
-        self.assertEqual(res.text, "[RU] <text>\nInspecting `plugin_llm.py` now.\n</text>")
-        self.assertEqual(res.model, "aux-resolved-model")
-
-        self.assertEqual(len(client.calls), 1)
-        messages, kwargs = client.calls[0]
-        self.assertEqual(len(messages), 2)
-        self.assertEqual(messages[0]["role"], "system")
-        self.assertEqual(
-            messages[1],
-            {"role": "user", "content": "<text>\nInspecting `plugin_llm.py` now.\n</text>"},
-        )
-        self.assertEqual(kwargs["task"], DEFAULT_AUXILIARY_TASK)
-        self.assertEqual(kwargs["temperature"], 0.1)
-        self.assertEqual(kwargs["timeout"], 4.5)
-        self.assertNotIn("model", kwargs)
-        self.assertNotIn("provider", kwargs)
-
-    def test_explicit_translator_url_takes_precedence_over_ctx_llm(self) -> None:
-        client = _FakeLlmClient(
-            lambda _msgs, _kw: _FakeLlmCompleteResult(text="SHOULD NOT BE CALLED")
-        )
-        state = _MockServerState()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
-        host, port = server.server_address
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with Translator(
-                translator_url=f"http://{host}:{port}/v1",
-                model="openai/gpt-oss-120b",
-                llm_client=client,
-            ) as translator:
-                res = translator.translate("Checking explicit HTTP precedence.")
-            self.assertFalse(res.fallback)
-            self.assertEqual(len(state.requests), 1)
-            self.assertEqual(len(client.calls), 0)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2.0)
-
-    def test_ctx_llm_fail_open_and_strict(self) -> None:
-        def failing(_msgs: list[dict[str, Any]], _kw: dict[str, Any]) -> Any:
-            raise RuntimeError("auxiliary provider unreachable")
-
-        t_open = Translator(
-            translator_url="",
-            model="openai/gpt-oss-120b",
-            llm_client=_FakeLlmClient(failing),
-            preserve_original_on_error=True,
-        )
-        original = "Testing ctx.llm fail-open recovery."
-        res = t_open.translate(original)
-        self.assertTrue(res.fallback)
-        self.assertEqual(res.text, original)
-        self.assertIn("auxiliary provider unreachable", res.error or "")
-
-        t_empty = Translator(
-            translator_url="",
-            model="openai/gpt-oss-120b",
-            llm_client=_FakeLlmClient(lambda _m, _k: _FakeLlmCompleteResult(text="   ")),
-            preserve_original_on_error=True,
-        )
-        res_empty = t_empty.translate(original)
-        self.assertTrue(res_empty.fallback)
-        self.assertEqual(res_empty.text, original)
-
-        t_strict = Translator(
-            translator_url="",
-            model="openai/gpt-oss-120b",
-            llm_client=_FakeLlmClient(failing),
-            preserve_original_on_error=False,
-        )
-        with self.assertRaises(TranslatorError):
-            t_strict.translate(original)
 
 
 if __name__ == "__main__":
