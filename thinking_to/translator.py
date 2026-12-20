@@ -27,33 +27,36 @@ Key reliability features:
 
 from __future__ import annotations
 
-import base64
 import http.client
 import json
 import re
 import secrets
 import socket
-import ssl
 import threading
 import time
-import urllib.request
-import weakref
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
+
+from thinking_to.http_transport import (
+    DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S,
+    DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+    DEFAULT_MAX_RESPONSE_BYTES,
+    STALE_KEEPALIVE_EXC,
+    CircuitBreaker,
+    KeepAliveHttpClient,
+    decode_error_body,
+    format_error_detail,
+    is_circuit_breaker_status,
+)
 
 DEFAULT_TARGET_LANGUAGE = "ru"
 DEFAULT_TIMEOUT_S = 6.0
 DEFAULT_TEMPERATURE = 0.1
 DEFAULT_REASONING_EFFORT = "none"
 DEFAULT_REASONING_DISABLED_MODE = "auto"
-DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3
-DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S = 30.0
 
-_MAX_REDIRECT_HOPS = 2
 _ERROR_INSPECT_MAX_BYTES = 4096
-_READ_CHUNK_BYTES = 65536
 
 _VERSIONED_PATH_RE = re.compile(
     r"(?:/v\d+(?:(?:alpha|beta)/openai)?|/api/paas/v\d+)$"
@@ -81,19 +84,8 @@ _EFFORT_UNKNOWN_PARAM_HINTS = (
 
 _DOWNGRADEABLE_EFFORTS = frozenset({"none", "disabled", "minimal"})
 
-_STALE_KEEPALIVE_EXC = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    http.client.CannotSendRequest,
-    http.client.ResponseNotReady,
-    ConnectionResetError,
-    BrokenPipeError,
-    ConnectionAbortedError,
-    ssl.SSLEOFError,
-    ssl.SSLZeroReturnError,
-)
-
-_ConnKey = tuple[str, str, int]  # (scheme, host, port)
+_STALE_KEEPALIVE_EXC = STALE_KEEPALIVE_EXC
+_is_circuit_breaker_status = is_circuit_breaker_status
 
 
 class TranslatorError(RuntimeError):
@@ -151,199 +143,6 @@ class TranslationResult:
     model: str = ""
     target_language: str = DEFAULT_TARGET_LANGUAGE
     skipped: bool = False
-
-
-def _safe_close(conn: Optional[http.client.HTTPConnection]) -> None:
-    if conn is None:
-        return
-    try:
-        conn.close()
-    except Exception:
-        pass
-
-
-def _url_origin(url: str) -> _ConnKey:
-    parts = urlsplit(url)
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    port = parts.port or (443 if scheme == "https" else 80)
-    return (scheme, host, port)
-
-
-def _proxy_auth_headers(proxy_parts: Any) -> dict[str, str]:
-    if proxy_parts.username is None:
-        return {}
-    user = unquote(proxy_parts.username)
-    pwd = unquote(proxy_parts.password or "")
-    token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
-    return {"Proxy-Authorization": f"Basic {token}"}
-
-
-def _resolve_proxy(scheme: str, host: str) -> str:
-    """Resolve HTTP(S) proxy URL for ``(scheme, host)`` via ``urllib.request.getproxies()``."""
-    proxies = urllib.request.getproxies()
-    if not proxies:
-        return ""
-    if urllib.request.proxy_bypass_environment(host, proxies):
-        return ""
-    candidate = (proxies.get(scheme) or proxies.get("all") or "").strip()
-    if not candidate:
-        return ""
-    if "://" not in candidate:
-        candidate = f"http://{candidate}"
-    return candidate
-
-
-def _make_conn(
-    scheme: str,
-    host: str,
-    port: int,
-    timeout_s: float,
-    proxy_url: str = "",
-) -> http.client.HTTPConnection:
-    if proxy_url:
-        proxy_parts = urlsplit(proxy_url)
-        proxy_scheme = proxy_parts.scheme.lower()
-        proxy_host = proxy_parts.hostname
-        if proxy_scheme not in ("http", "https") or not proxy_host:
-            raise ValueError(f"Invalid proxy URL: {proxy_url!r}")
-        proxy_port = proxy_parts.port or (443 if proxy_scheme == "https" else 80)
-        if scheme == "https":
-            conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=timeout_s)
-            tunnel_headers = _proxy_auth_headers(proxy_parts)
-            conn.set_tunnel(host, port, headers=tunnel_headers or None)
-            return conn
-        if proxy_scheme == "https":
-            return http.client.HTTPSConnection(proxy_host, proxy_port, timeout=timeout_s)
-        return http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout_s)
-
-    if scheme == "https":
-        return http.client.HTTPSConnection(host, port, timeout=timeout_s)
-    return http.client.HTTPConnection(host, port, timeout=timeout_s)
-
-
-class _ThreadConnBucket:
-    """Per-thread map of idle keep-alive connections keyed by ``(scheme, host, port)``."""
-
-    def __init__(self) -> None:
-        self.conns: dict[_ConnKey, tuple[http.client.HTTPConnection, str]] = {}
-
-    def __del__(self) -> None:
-        entries = list(self.conns.values())
-        self.conns.clear()
-        for conn, _ in entries:
-            _safe_close(conn)
-
-
-class _ConnectionPool:
-    """Thread-local HTTP/1.1 keep-alive connection pool with thread-safe ``close_all()``."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._local = threading.local()
-        self._buckets: weakref.WeakSet[_ThreadConnBucket] = weakref.WeakSet()
-        self._in_use: set[http.client.HTTPConnection] = set()
-        self._gen: int = 0
-
-    def _get_bucket(self) -> _ThreadConnBucket:
-        bucket: Optional[_ThreadConnBucket] = getattr(self._local, "bucket", None)
-        if bucket is None:
-            bucket = _ThreadConnBucket()
-            self._local.bucket = bucket
-            with self._lock:
-                self._buckets.add(bucket)
-        return bucket
-
-    def acquire(
-        self,
-        key: _ConnKey,
-        timeout_s: float,
-        proxy_url: str = "",
-    ) -> tuple[http.client.HTTPConnection, bool, int]:
-        """Acquire a thread-local connection for ``key`` (reused or fresh)."""
-        scheme, host, port = key
-        bucket = self._get_bucket()
-        stale_to_close: Optional[http.client.HTTPConnection] = None
-
-        with self._lock:
-            gen = self._gen
-            entry = bucket.conns.pop(key, None)
-            reused_conn: Optional[http.client.HTTPConnection] = None
-            if entry is not None:
-                conn, cached_proxy = entry
-                if cached_proxy != proxy_url or conn.sock is None:
-                    stale_to_close = conn
-                else:
-                    reused_conn = conn
-                    self._in_use.add(conn)
-
-        if reused_conn is not None:
-            reused_conn.timeout = timeout_s
-            try:
-                if reused_conn.sock is None:
-                    raise OSError("Socket already closed")
-                reused_conn.sock.settimeout(timeout_s)
-            except OSError:
-                with self._lock:
-                    self._in_use.discard(reused_conn)
-                stale_to_close = reused_conn
-            else:
-                return reused_conn, True, gen
-
-        if stale_to_close is not None:
-            _safe_close(stale_to_close)
-
-        fresh = _make_conn(scheme, host, port, timeout_s, proxy_url=proxy_url)
-        with self._lock:
-            gen = self._gen
-            self._in_use.add(fresh)
-        return fresh, False, gen
-
-    def release(
-        self,
-        key: _ConnKey,
-        conn: http.client.HTTPConnection,
-        proxy_url: str,
-        gen: int,
-        *,
-        keep: bool,
-    ) -> None:
-        """Return ``conn`` to the current thread's pool when ``keep`` is True, else close it."""
-        bucket = self._get_bucket()
-        to_close: Optional[http.client.HTTPConnection] = None
-
-        with self._lock:
-            self._in_use.discard(conn)
-            if keep and gen == self._gen and conn.sock is not None:
-                prev = bucket.conns.get(key)
-                bucket.conns[key] = (conn, proxy_url)
-                if prev is not None and prev[0] is not conn:
-                    to_close = prev[0]
-            else:
-                to_close = conn
-
-        if to_close is not None:
-            _safe_close(to_close)
-
-    def close_all(self) -> None:
-        """Close every idle and in-flight connection tracked across all threads."""
-        conns_to_close: list[http.client.HTTPConnection] = []
-        with self._lock:
-            self._gen += 1
-            for bucket in list(self._buckets):
-                for conn, _ in bucket.conns.values():
-                    conns_to_close.append(conn)
-                bucket.conns.clear()
-            conns_to_close.extend(self._in_use)
-            self._in_use.clear()
-
-        for conn in conns_to_close:
-            _safe_close(conn)
-
-    def idle_count(self) -> int:
-        """Return total number of currently pooled idle connections across threads."""
-        with self._lock:
-            return sum(len(bucket.conns) for bucket in list(self._buckets))
 
 
 def _contains_tag(text: str, tag: str) -> bool:
@@ -674,17 +473,12 @@ def _build_empty_content_retry_payload(
 
 def _decode_error_body(raw_bytes: bytes, max_bytes: int = _ERROR_INSPECT_MAX_BYTES) -> str:
     """Decode up to ``max_bytes`` of an HTTP error body for inspection."""
-    if not raw_bytes:
-        return ""
-    return raw_bytes[:max_bytes].decode("utf-8", errors="replace").strip()
+    return decode_error_body(raw_bytes, max_bytes=max_bytes)
 
 
 def _format_error_detail(raw_bytes: bytes) -> str:
     """Best-effort short snippet of an HTTP error body for display/logging."""
-    text = _decode_error_body(raw_bytes, max_bytes=_ERROR_INSPECT_MAX_BYTES)
-    if len(text) > 200:
-        text = text[:200] + "..."
-    return text
+    return format_error_detail(raw_bytes, max_chars=200)
 
 
 def _adjust_rejected_reasoning_params(
@@ -755,64 +549,6 @@ def _adjust_rejected_reasoning_params(
     return retried, actual_dropped, downgraded_effort
 
 
-def _remaining_timeout(deadline: float, total_timeout_s: float) -> float:
-    remaining = deadline - time.perf_counter()
-    if remaining <= 0.0:
-        raise TimeoutError(f"Request timed out after {total_timeout_s}s")
-    return remaining
-
-
-def _read_bounded_body(
-    response: http.client.HTTPResponse,
-    max_bytes: int,
-    deadline: float,
-    total_timeout_s: float,
-) -> bytes:
-    """Read an HTTP response body bounded by ``max_bytes`` and ``deadline``."""
-    cl_header = response.getheader("Content-Length")
-    if cl_header is not None and max_bytes > 0:
-        try:
-            declared = int(cl_header.strip())
-        except ValueError:
-            declared = -1
-        if declared > max_bytes:
-            raise ValueError(
-                f"Response Content-Length ({declared}) exceeds max_response_bytes ({max_bytes})"
-            )
-
-    if max_bytes <= 0:
-        return response.read()
-
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        rem = _remaining_timeout(deadline, total_timeout_s)
-        fp = getattr(response, "fp", None)
-        if fp is not None:
-            raw_io = getattr(fp, "raw", None)
-            sock = getattr(raw_io, "_sock", None)
-            if sock is not None:
-                try:
-                    sock.settimeout(rem)
-                except OSError:
-                    pass
-        to_read = min(_READ_CHUNK_BYTES, (max_bytes - total) + 1)
-        chunk = response.read(to_read)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise ValueError(
-                f"Response body exceeds max_response_bytes ({max_bytes})"
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _is_circuit_breaker_status(status: int) -> bool:
-    return status in (401, 403, 429) or (500 <= status < 600)
-
-
 class Translator:
     """Direct HTTP/1.1 keep-alive client for translating reasoning fragments."""
 
@@ -859,88 +595,43 @@ class Translator:
                 circuit_breaker_cooldown_s=circuit_breaker_cooldown_s,
             )
         self.config = config
-        self._pool = _ConnectionPool()
+        self._http = KeepAliveHttpClient(
+            max_response_bytes=self.config.max_response_bytes,
+            default_timeout_s=self.config.timeout_s,
+        )
+        self._pool = self._http._pool
+        self._circuit_breaker = CircuitBreaker(
+            threshold=self.config.circuit_breaker_threshold,
+            cooldown_s=self.config.circuit_breaker_cooldown_s,
+        )
         self._rejected_lock = threading.Lock()
         self._rejected_reasoning_keys: dict[tuple[str, str], set[str]] = {}
         self._effort_overrides: dict[tuple[str, str], str] = {}
 
-        self._cb_lock = threading.Lock()
-        self._cb_failures: int = 0
-        self._cb_open_until: float = 0.0
-        self._cb_last_error: str = ""
-        self._cb_probe_in_flight: bool = False
-
     @property
     def circuit_open(self) -> bool:
         """Return True while the circuit breaker is open within its cooldown window."""
-        with self._cb_lock:
-            if self._cb_open_until <= 0.0:
-                return False
-            return time.monotonic() < self._cb_open_until
+        return self._circuit_breaker.is_open
+
+    @property
+    def _cb_open_until(self) -> float:
+        with self._circuit_breaker._lock:
+            return self._circuit_breaker._open_until
+
+    @_cb_open_until.setter
+    def _cb_open_until(self, value: float) -> None:
+        with self._circuit_breaker._lock:
+            self._circuit_breaker._open_until = float(value)
 
     def close(self) -> None:
         """Close all tracked HTTP(S) keep-alive connections across all threads."""
-        self._pool.close_all()
+        self._http.close()
 
     def __enter__(self) -> Translator:
         return self
 
     def __exit__(self, *_exc_info: Any) -> None:
         self.close()
-
-    def _cb_allow_request(self) -> tuple[bool, bool, str]:
-        """Check circuit breaker state; returns ``(allowed, is_probe, open_error)``."""
-        threshold = self.config.circuit_breaker_threshold
-        if threshold <= 0:
-            return True, False, ""
-        with self._cb_lock:
-            if self._cb_open_until <= 0.0:
-                return True, False, ""
-            now = time.monotonic()
-            if now < self._cb_open_until:
-                remaining = max(0.0, self._cb_open_until - now)
-                detail = self._cb_last_error or "upstream unavailable"
-                return (
-                    False,
-                    False,
-                    f"Circuit breaker open: {detail} (retry in {remaining:.1f}s)",
-                )
-            if self._cb_probe_in_flight:
-                detail = self._cb_last_error or "upstream unavailable"
-                return (
-                    False,
-                    False,
-                    f"Circuit breaker open: probe in progress ({detail})",
-                )
-            self._cb_probe_in_flight = True
-            return True, True, ""
-
-    def _cb_record_success(self) -> None:
-        with self._cb_lock:
-            self._cb_failures = 0
-            self._cb_open_until = 0.0
-            self._cb_last_error = ""
-            self._cb_probe_in_flight = False
-
-    def _cb_record_failure(self, error_msg: str, *, is_probe: bool) -> None:
-        threshold = self.config.circuit_breaker_threshold
-        with self._cb_lock:
-            if threshold <= 0:
-                self._cb_probe_in_flight = False
-                return
-            self._cb_last_error = error_msg
-            cooldown_s = max(0.0, float(self.config.circuit_breaker_cooldown_s))
-            if is_probe:
-                self._cb_probe_in_flight = False
-                self._cb_open_until = time.monotonic() + cooldown_s
-                return
-            self._cb_failures += 1
-            if self._cb_failures >= threshold:
-                self._cb_open_until = time.monotonic() + cooldown_s
-
-    def _cb_release_probe(self) -> None:
-        with self._cb_lock:
-            self._cb_probe_in_flight = False
 
     def _build_messages_with_tag(
         self,
@@ -1159,96 +850,6 @@ class Translator:
                 existing_lower[hk_l] = hk
         return headers
 
-    def _send_single_request(
-        self,
-        url: str,
-        body: bytes,
-        headers: dict[str, str],
-        deadline: float,
-        total_timeout_s: float,
-    ) -> tuple[int, str, bytes, Optional[str]]:
-        parts = urlsplit(url)
-        scheme = parts.scheme.lower()
-        host = parts.hostname
-        if scheme not in ("http", "https") or not host:
-            raise ValueError(f"Invalid HTTP(S) translator_url: {url!r}")
-        port = parts.port or (443 if scheme == "https" else 80)
-        target = parts.path or "/"
-        if parts.query:
-            target = f"{target}?{parts.query}"
-
-        proxy_url = _resolve_proxy(scheme, host)
-        key: _ConnKey = (scheme, host, port)
-
-        req_headers = dict(headers)
-        if proxy_url and scheme == "http":
-            req_target = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", parts.query, ""))
-            if not any(k.lower() == "host" for k in req_headers):
-                req_headers["Host"] = parts.netloc
-            proxy_parts = urlsplit(proxy_url)
-            for pk, pv in _proxy_auth_headers(proxy_parts).items():
-                if not any(k.lower() == pk.lower() for k in req_headers):
-                    req_headers[pk] = pv
-        else:
-            req_target = target
-
-        client_requests_close = any(
-            k.lower() == "connection" and "close" in v.lower()
-            for k, v in req_headers.items()
-        )
-
-        last_exc: Optional[BaseException] = None
-        for attempt in range(2):
-            rem = _remaining_timeout(deadline, total_timeout_s)
-            conn, reused, gen = self._pool.acquire(key, rem, proxy_url=proxy_url)
-            keep_conn = False
-            try:
-                conn.request("POST", req_target, body=body, headers=req_headers)
-                rem = _remaining_timeout(deadline, total_timeout_s)
-                if conn.sock is not None:
-                    try:
-                        conn.sock.settimeout(rem)
-                    except OSError:
-                        pass
-                response = conn.getresponse()
-                try:
-                    status = response.status
-                    reason = response.reason or ""
-                    location = response.getheader("Location")
-                    conn_hdr = (response.getheader("Connection") or "").lower()
-                    will_close = bool(getattr(response, "will_close", False))
-                    raw_bytes = _read_bounded_body(
-                        response,
-                        self.config.max_response_bytes,
-                        deadline,
-                        total_timeout_s,
-                    )
-                finally:
-                    response.close()
-
-                if (
-                    not client_requests_close
-                    and not will_close
-                    and "close" not in conn_hdr
-                    and 100 <= status < 600
-                    and conn.sock is not None
-                ):
-                    keep_conn = True
-                return status, reason, raw_bytes, location
-            except (TimeoutError, socket.timeout):
-                raise
-            except _STALE_KEEPALIVE_EXC as exc:
-                last_exc = exc
-                if reused and attempt == 0:
-                    continue
-                raise
-            finally:
-                self._pool.release(key, conn, proxy_url, gen, keep=keep_conn)
-
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("HTTP POST failed without response")
-
     def _send_http_post(
         self,
         endpoint: str,
@@ -1257,30 +858,16 @@ class Translator:
         deadline: float,
         total_timeout_s: float,
     ) -> tuple[int, str, bytes]:
-        """Send POST with safe 307/308 redirect handling (max 2 hops)."""
-        current_url = endpoint
-        current_headers = dict(headers)
-
-        for hop in range(_MAX_REDIRECT_HOPS + 1):
-            status, reason, raw_bytes, location = self._send_single_request(
-                current_url, body, current_headers, deadline, total_timeout_s
-            )
-            if status in (307, 308) and location and hop < _MAX_REDIRECT_HOPS:
-                next_url = urljoin(current_url, location.strip())
-                next_parts = urlsplit(next_url)
-                if next_parts.scheme.lower() not in ("http", "https") or not next_parts.hostname:
-                    raise ValueError(f"Invalid redirect target URL: {next_url!r}")
-                if _url_origin(next_url) != _url_origin(current_url):
-                    current_headers = {
-                        k: v
-                        for k, v in current_headers.items()
-                        if k.lower() not in ("authorization", "proxy-authorization", "host")
-                    }
-                current_url = next_url
-                continue
-            return status, reason, raw_bytes
-
-        raise RuntimeError("HTTP redirect loop exceeded limit")
+        """Send POST via shared :class:`KeepAliveHttpClient`."""
+        resp = self._http.post(
+            endpoint,
+            body,
+            headers,
+            deadline=deadline,
+            timeout_s=total_timeout_s,
+            max_response_bytes=self.config.max_response_bytes,
+        )
+        return resp.status, resp.reason, resp.body
 
     def _translate_via_http(
         self,
@@ -1300,7 +887,7 @@ class Translator:
             if self.config.timeout_s <= 0:
                 raise ValueError(f"timeout_s must be positive, got {self.config.timeout_s}")
 
-            allowed, is_probe, open_error = self._cb_allow_request()
+            allowed, is_probe, open_error = self._circuit_breaker.check_allowed()
             if not allowed:
                 return self._handle_error(text, lang, started, open_error)
 
@@ -1386,7 +973,7 @@ class Translator:
                 if detail:
                     msg = f"{msg}: {detail}"
                 if _is_circuit_breaker_status(status):
-                    self._cb_record_failure(msg, is_probe=is_probe)
+                    self._circuit_breaker.record_failure(msg, is_probe=is_probe)
                     probe_settled = True
                 raise TranslatorError(msg, status_code=status)
 
@@ -1414,7 +1001,7 @@ class Translator:
                         if detail:
                             msg = f"{msg}: {detail}"
                         if _is_circuit_breaker_status(status):
-                            self._cb_record_failure(msg, is_probe=is_probe)
+                            self._circuit_breaker.record_failure(msg, is_probe=is_probe)
                             probe_settled = True
                         raise TranslatorError(msg, status_code=status)
                     decoded = raw_bytes.decode("utf-8")
@@ -1422,7 +1009,7 @@ class Translator:
 
             translated = _strip_outer_text_tag(_extract_content_text(parsed), tag=source_tag)
 
-            self._cb_record_success()
+            self._circuit_breaker.record_success()
             probe_settled = True
 
             latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
@@ -1439,13 +1026,13 @@ class Translator:
 
         except (TimeoutError, socket.timeout) as exc:
             msg = f"Request timed out after {self.config.timeout_s}s"
-            self._cb_record_failure(msg, is_probe=is_probe)
+            self._circuit_breaker.record_failure(msg, is_probe=is_probe)
             probe_settled = True
             return self._handle_error(text, lang, started, msg, cause=exc)
 
         except (http.client.HTTPException, OSError) as exc:
             msg = f"HTTP transport error: {exc}"
-            self._cb_record_failure(msg, is_probe=is_probe)
+            self._circuit_breaker.record_failure(msg, is_probe=is_probe)
             probe_settled = True
             return self._handle_error(text, lang, started, msg, cause=exc)
 
@@ -1464,7 +1051,7 @@ class Translator:
             )
         finally:
             if is_probe and not probe_settled:
-                self._cb_release_probe()
+                self._circuit_breaker.release_probe()
 
     def _handle_error(
         self,
