@@ -12,8 +12,11 @@ from typing import Any
 from unittest.mock import patch
 
 import thinking_to
+from thinking_to.chunker import DEFAULT_BUFFER_MAX_CHARS as CHUNKER_DEFAULT_BUFFER_MAX_CHARS
 from thinking_to.settings import (
+    DEFAULT_ADAPTIVE_CHUNKING,
     DEFAULT_AUTO_DETECT_LANGUAGE,
+    DEFAULT_BUFFER_MAX_CHARS,
     DEFAULT_DRAIN_ON_STREAM_END_MS,
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_REASONING_EFFORT,
@@ -66,7 +69,11 @@ class TestPluginSettings(unittest.TestCase):
         self.assertIn("target_language", ctx.get_config_keys)
         self.assertEqual(settings.api_key_env, "")
         self.assertEqual(settings.buffer_min_chars, 120)
-        self.assertEqual(settings.buffer_max_chars, 450)
+        self.assertEqual(settings.buffer_max_chars, 600)
+        self.assertEqual(DEFAULT_BUFFER_MAX_CHARS, 600)
+        self.assertEqual(CHUNKER_DEFAULT_BUFFER_MAX_CHARS, 600)
+        self.assertTrue(settings.adaptive_chunking)
+        self.assertTrue(DEFAULT_ADAPTIVE_CHUNKING)
         self.assertEqual(settings.flush_idle_ms, 700)
         self.assertEqual(settings.timeout_s, 6.0)
         self.assertEqual(DEFAULT_TIMEOUT_S, 6.0)
@@ -131,6 +138,7 @@ class TestPluginSettings(unittest.TestCase):
                 "write_live_log": True,
                 "reasoning_effort": "low",
                 "auto_detect_language": False,
+                "adaptive_chunking": False,
                 "max_concurrency": 4,
                 "drain_on_stream_end_ms": 2500,
             }
@@ -163,6 +171,7 @@ class TestPluginSettings(unittest.TestCase):
         self.assertTrue(settings.write_live_log)
         self.assertEqual(settings.reasoning_effort, "low")
         self.assertFalse(settings.auto_detect_language)
+        self.assertFalse(settings.adaptive_chunking)
         self.assertEqual(settings.max_concurrency, 4)
         self.assertEqual(settings.drain_on_stream_end_ms, 2500)
 
@@ -265,6 +274,8 @@ class TestPluginSettings(unittest.TestCase):
         )
         self.assertIn('version: "0.2.0"', manifest_text)
         self.assertIn("auto_detect_language:", manifest_text)
+        self.assertIn("adaptive_chunking:", manifest_text)
+        self.assertIn("default: 600", manifest_text)
         self.assertIn("max_concurrency:", manifest_text)
         self.assertIn("drain_on_stream_end_ms:", manifest_text)
 
@@ -273,12 +284,14 @@ class TestPluginSettings(unittest.TestCase):
             _FakeCtx(
                 {
                     "auto_detect_language": "off",
+                    "adaptive_chunking": "off",
                     "max_concurrency": 0,
                     "drain_on_stream_end_ms": -50,
                 }
             )
         )
         self.assertFalse(low.auto_detect_language)
+        self.assertFalse(low.adaptive_chunking)
         self.assertEqual(low.max_concurrency, 1)
         self.assertEqual(low.drain_on_stream_end_ms, 0)
 
@@ -287,12 +300,14 @@ class TestPluginSettings(unittest.TestCase):
             _FakeCtx(
                 {
                     "auto_detect_language": "yes",
+                    "adaptive_chunking": "yes",
                     "max_concurrency": 99,
                     "drain_on_stream_end_ms": 25000,
                 }
             )
         )
         self.assertTrue(high.auto_detect_language)
+        self.assertTrue(high.adaptive_chunking)
         self.assertEqual(high.max_concurrency, 4)
         self.assertEqual(high.drain_on_stream_end_ms, 10000)
 

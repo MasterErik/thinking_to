@@ -47,6 +47,7 @@ plugins:
         translator_model: "openai/gpt-oss-120b"
         api_key_env: "OPENROUTER_API_KEY"
         auto_detect_language: true # per-session language auto-detection in pre_llm_call
+        adaptive_chunking: true # hybrid Nagle queue coalescing + rate/latency-aware chunk sizing (default buffer_max_chars: 600)
         max_concurrency: 2 # bounded per-stream parallel translations (1..4, strict FIFO delivery)
         drain_on_stream_end_ms: 0 # optional bounded wait on stream end (0..10000ms; 0 = non-blocking)
         write_live_log: false
@@ -62,7 +63,7 @@ plugins:
 
 ## Commands
 
-- `/thinking-to status` — active/inactive state, config/options (`auto_detect_language`, `max_concurrency`, `drain_on_stream_end_ms`), warnings (missing config, missing secret, `circuit_open`), and translation/latency stats
+- `/thinking-to status` — active/inactive state, config/options (`auto_detect_language`, `adaptive_chunking`, `max_concurrency`, `drain_on_stream_end_ms`), warnings (missing config, missing secret, `circuit_open`), and translation/latency stats
 - `/thinking-to last [N] [session_id]` — recent translated entries (default `N=5`)
 - `/thinking-to on` | `/thinking-to off` — enable or disable translation and CLI output
 - `/thinking-to lang <code>` — set and persist global `target_language` (e.g. `ru`, `uk`, `en`, `de`, `pt-BR`) and clear per-session overrides

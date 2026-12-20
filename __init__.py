@@ -450,6 +450,7 @@ def _format_status(
         f"thinking-to: {state_label} | target_language={lang_display} "
         f"| translator_model={s.translator_model} | translator_url={url_display}",
         f"options: auto_detect_language={str(s.auto_detect_language).lower()} "
+        f"| adaptive_chunking={str(s.adaptive_chunking).lower()} "
         f"| max_concurrency={s.max_concurrency} "
         f"| drain_on_stream_end_ms={s.drain_on_stream_end_ms}",
         f"stats: translated={stats['translated_chunks']} skipped={stats['skipped_chunks']} "

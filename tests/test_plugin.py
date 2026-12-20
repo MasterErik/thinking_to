@@ -482,6 +482,7 @@ class TestPluginEntryPoint(unittest.TestCase):
                 {
                     "api_key_env": "NONEXISTENT_THINKING_TO_SECRET",
                     "auto_detect_language": False,
+                    "adaptive_chunking": False,
                     "max_concurrency": 3,
                     "drain_on_stream_end_ms": 1500,
                 }
@@ -493,6 +494,7 @@ class TestPluginEntryPoint(unittest.TestCase):
 
         status_out = ctx.commands["thinking-to"]["handler"]("status")
         self.assertIn("auto_detect_language=false", status_out)
+        self.assertIn("adaptive_chunking=false", status_out)
         self.assertIn("max_concurrency=3", status_out)
         self.assertIn("drain_on_stream_end_ms=1500", status_out)
         self.assertIn("NONEXISTENT_THINKING_TO_SECRET", status_out)
@@ -960,6 +962,7 @@ class TestPluginEntryPoint(unittest.TestCase):
         status_out = cmd("status")
         self.assertIn("thinking-to: on", status_out)
         self.assertNotIn("mode=", status_out)
+        self.assertIn("adaptive_chunking=true", status_out)
         self.assertIn("translator_model=openai/gpt-oss-120b", status_out)
         self.assertIn(f"translator_url={self.server.base_url}", status_out)
         self.assertIn("translated=2", status_out)

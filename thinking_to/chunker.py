@@ -6,8 +6,14 @@ import time
 from dataclasses import dataclass
 
 DEFAULT_BUFFER_MIN_CHARS: int = 120
-DEFAULT_BUFFER_MAX_CHARS: int = 450
+DEFAULT_BUFFER_MAX_CHARS: int = 600
+DEFAULT_ADAPTIVE_CHUNKING: bool = True
 DEFAULT_FLUSH_IDLE_MS: int = 700
+
+_RATE_WINDOW_MIN_MS: float = 200.0
+_RATE_IDLE_GAP_MS: float = 2000.0
+_RATE_EWMA_ALPHA: float = 0.3
+_ADAPTIVE_MAX_WAIT_MS: float = 1800.0
 
 _ABBREVIATIONS: frozenset[str] = frozenset(
     {
@@ -179,6 +185,7 @@ class ReasoningChunker:
         buffer_min_chars: int = DEFAULT_BUFFER_MIN_CHARS,
         buffer_max_chars: int = DEFAULT_BUFFER_MAX_CHARS,
         flush_idle_ms: int = DEFAULT_FLUSH_IDLE_MS,
+        adaptive_chunking: bool = DEFAULT_ADAPTIVE_CHUNKING,
     ) -> None:
         if buffer_min_chars < 1:
             raise ValueError("buffer_min_chars must be >= 1")
@@ -190,9 +197,17 @@ class ReasoningChunker:
         self.buffer_min_chars = int(buffer_min_chars)
         self.buffer_max_chars = int(buffer_max_chars)
         self.flush_idle_ms = int(flush_idle_ms)
+        self.adaptive_chunking = bool(adaptive_chunking)
 
         self._buffer: str = ""
         self._last_delta_ms: float | None = None
+
+        # Adaptive rate-tracking & progressive emission state.
+        self._ewma_rate: float | None = None
+        self._rate_win_start_ms: float | None = None
+        self._rate_win_chars: int = 0
+        self._rate_prev_ts_ms: float | None = None
+        self._chunks_emitted: int = 0
 
         # Committed parser state at index 0 of self._buffer.
         self._fence_char: str | None = None
@@ -235,8 +250,78 @@ class ReasoningChunker:
         """Return timestamp (ms) of the most recent non-empty delta while buffer is non-empty."""
         return self._last_delta_ms
 
+    @property
+    def ewma_rate(self) -> float | None:
+        """Return windowed EWMA character arrival rate in chars/ms, or ``None``."""
+        return self._ewma_rate
+
+    @property
+    def chunks_emitted(self) -> int:
+        """Return number of chunks emitted since initialization or last ``reset()``."""
+        return self._chunks_emitted
+
     def __len__(self) -> int:
         return len(self._buffer)
+
+    def _record_arrival(self, num_chars: int, ts_ms: float) -> None:
+        """Update windowed EWMA char arrival rate (chars/ms), ignoring idle gaps > 2000ms."""
+        if self._rate_prev_ts_ms is None or self._rate_win_start_ms is None:
+            self._rate_win_start_ms = ts_ms
+            self._rate_win_chars = 0
+            self._rate_prev_ts_ms = ts_ms
+            return
+
+        gap_ms = ts_ms - self._rate_prev_ts_ms
+        if gap_ms < 0.0 or gap_ms > _RATE_IDLE_GAP_MS:
+            # Ignore thinking pauses (>2s) or clock regressions; re-anchor fresh window.
+            self._rate_win_start_ms = ts_ms
+            self._rate_win_chars = 0
+            self._rate_prev_ts_ms = ts_ms
+            return
+
+        self._rate_prev_ts_ms = ts_ms
+        self._rate_win_chars += num_chars
+        dt_ms = ts_ms - self._rate_win_start_ms
+        if dt_ms >= _RATE_WINDOW_MIN_MS:
+            sample_rate = self._rate_win_chars / dt_ms
+            if self._ewma_rate is None:
+                self._ewma_rate = sample_rate
+            else:
+                self._ewma_rate = (
+                    _RATE_EWMA_ALPHA * sample_rate
+                    + (1.0 - _RATE_EWMA_ALPHA) * self._ewma_rate
+                )
+            self._rate_win_start_ms = ts_ms
+            self._rate_win_chars = 0
+
+    def effective_min_chars(self, translator_latency_ms: float | None = None) -> int:
+        """Compute adaptive minimum chunk size combining progressive ramp and Little's Law."""
+        if (
+            not self.adaptive_chunking
+            or self._chunks_emitted == 0
+            or self._ewma_rate is None
+        ):
+            return self.buffer_min_chars
+
+        soft_cap = max(self.buffer_min_chars, int(0.75 * self.buffer_max_chars))
+        ramp_target = min(
+            self.buffer_min_chars * min(1.0 + 0.5 * self._chunks_emitted, 2.5),
+            self._ewma_rate * _ADAPTIVE_MAX_WAIT_MS,
+        )
+        lat_ms = (
+            float(translator_latency_ms)
+            if translator_latency_ms is not None and translator_latency_ms > 0
+            else 0.0
+        )
+        little_target = 1.2 * self._ewma_rate * lat_ms
+        return int(
+            round(
+                max(
+                    self.buffer_min_chars,
+                    min(soft_cap, max(ramp_target, little_target)),
+                )
+            )
+        )
 
     def _reset_scan_cursor(self) -> None:
         self._scan_pos = 0
@@ -247,9 +332,14 @@ class ReasoningChunker:
         self._last_safe_boundary = None
 
     def reset(self) -> None:
-        """Discard buffered text and reset code-fence/idle/scan state."""
+        """Discard buffered text and reset code-fence/idle/scan/adaptive state."""
         self._buffer = ""
         self._last_delta_ms = None
+        self._ewma_rate = None
+        self._rate_win_start_ms = None
+        self._rate_win_chars = 0
+        self._rate_prev_ts_ms = None
+        self._chunks_emitted = 0
         self._fence_char = None
         self._fence_len = 0
         self._inline_tick_len = 0
@@ -257,33 +347,59 @@ class ReasoningChunker:
         self._last_chunk_started_in_code_fence = False
         self._reset_scan_cursor()
 
-    def push(self, delta: str, now_ms: float | None = None) -> list[str]:
+    def push(
+        self,
+        delta: str,
+        now_ms: float | None = None,
+        translator_latency_ms: float | None = None,
+    ) -> list[str]:
         """Append ``delta`` and emit any ready chunks in strict FIFO order."""
-        return [s.text for s in self.push_slices(delta, now_ms=now_ms)]
+        return [
+            s.text
+            for s in self.push_slices(
+                delta,
+                now_ms=now_ms,
+                translator_latency_ms=translator_latency_ms,
+            )
+        ]
 
     def push_with_meta(
-        self, delta: str, now_ms: float | None = None
+        self,
+        delta: str,
+        now_ms: float | None = None,
+        translator_latency_ms: float | None = None,
     ) -> list[tuple[str, bool]]:
         """Append ``delta`` and emit ``(chunk, starts_in_code_fence)`` pairs in FIFO order."""
         return [
             (s.text, s.starts_in_code_fence)
-            for s in self.push_slices(delta, now_ms=now_ms)
+            for s in self.push_slices(
+                delta,
+                now_ms=now_ms,
+                translator_latency_ms=translator_latency_ms,
+            )
         ]
 
     def push_slices(
-        self, delta: str, now_ms: float | None = None
+        self,
+        delta: str,
+        now_ms: float | None = None,
+        translator_latency_ms: float | None = None,
     ) -> list[ChunkSlice]:
         """Append ``delta`` and emit :class:`ChunkSlice` objects in strict FIFO order."""
         if not delta:
             return []
 
         ts = _now_ms() if now_ms is None else float(now_ms)
+        self._record_arrival(len(delta), ts)
         self._buffer += delta
         self._last_delta_ms = ts
 
         emitted: list[ChunkSlice] = []
-        while len(self._buffer) >= self.buffer_min_chars:
-            split_idx = self._find_split_index()
+        while True:
+            effective_min = self.effective_min_chars(translator_latency_ms)
+            if len(self._buffer) < effective_min:
+                break
+            split_idx = self._find_split_index(min_chars=effective_min)
             if split_idx is None:
                 break
             starts_in_fence = self._fence_char is not None
@@ -292,6 +408,7 @@ class ReasoningChunker:
             is_pure_code = self._advance_state(chunk)
             ends_in_fence = self._fence_char is not None
             self._last_chunk_started_in_code_fence = starts_in_fence
+            self._chunks_emitted += 1
             emitted.append(
                 ChunkSlice(
                     text=chunk,
@@ -350,6 +467,7 @@ class ReasoningChunker:
             is_pure_code = self._advance_state(chunk)
             ends_in_fence = self._fence_char is not None
             self._last_chunk_started_in_code_fence = starts_in_fence
+            self._chunks_emitted += 1
             emitted.append(
                 ChunkSlice(
                     text=chunk,
@@ -676,7 +794,8 @@ class ReasoningChunker:
         self._reset_scan_cursor()
         return bool(chunk) and saw_code_fence and not has_outside_prose
 
-    def _find_split_index(self) -> int | None:
+    def _find_split_index(self, min_chars: int | None = None) -> int | None:
+        target_min = self.buffer_min_chars if min_chars is None else min_chars
         buf = self._buffer
         limit = min(len(buf), self.buffer_max_chars)
         is_at_cap = len(buf) >= self.buffer_max_chars
@@ -706,7 +825,7 @@ class ReasoningChunker:
         else:
             safe_boundary = self._last_safe_boundary
 
-        if safe_boundary is not None and safe_boundary >= self.buffer_min_chars:
+        if safe_boundary is not None and safe_boundary >= target_min:
             return safe_boundary
 
         if is_at_cap:
@@ -780,6 +899,7 @@ class ReasoningChunker:
 
 __all__ = [
     "ChunkSlice",
+    "DEFAULT_ADAPTIVE_CHUNKING",
     "DEFAULT_BUFFER_MAX_CHARS",
     "DEFAULT_BUFFER_MIN_CHARS",
     "DEFAULT_FLUSH_IDLE_MS",

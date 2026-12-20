@@ -37,12 +37,12 @@ It translates LLM internal reasoning streams (`kind="reasoning"`) into a require
    - Network errors, HTTP errors, timeouts (`timeout_s`), circuit-breaker open state, or malformed responses never block the main stream and (when `preserve_original_on_error: true`) return the original text (`fallback=True`).
    - Every fallback, worker exception (`preserve_original_on_error=False`), and `ThoughtStore` / `live.log` failure logs `logger.warning(...)` so errors (e.g. Groq HTTP `429`) are visible in `errors.log`.
 8. **Preserve code, paths, and identifiers:**
-   - The translator system prompt and `chunker.py` (incremental scan, bounded `_hard_split_index`, CJK/quote sentence boundaries, `ChunkSlice` code-fence and `is_pure_code` metadata) must preserve filenames, Windows/POSIX paths, CLI commands, symbol/variable names, JSON keys, and fenced code blocks ```` ```...``` ````.
+   - The translator system prompt and `chunker.py` (incremental scan, bounded `_hard_split_index`, CJK/quote sentence boundaries, `ChunkSlice` code-fence and `is_pure_code` metadata, default `buffer_max_chars=600`, and Layer 2 adaptive `effective_min_chars` combining windowed EWMA arrival rate + progressive ramp + Little's Law while keeping Chunk 0 at `buffer_min_chars` and ignoring idle gaps `> 2000ms`) must preserve filenames, Windows/POSIX paths, CLI commands, symbol/variable names, JSON keys, and fenced code blocks ```` ```...``` ````.
 9. **Strict FIFO ordering, bounded concurrency, context isolation, and thread safety:**
    - Buffers and queues are keyed by `(hermes_home_key, session_id, stream_id)` (a monotonic per-session `seq-N` is generated when `stream_id`/`turn_id` are absent; `on_stream_delta(kind="text")` fast-paths without allocating `seq-N` when no reasoning is pending; `on_stream_end` handles `turn_id` vs `turn_id:iteration` mismatches; per-session runtime tracking is consolidated in `SessionState` and atomically pruned on `on_session_end` alongside language overrides).
    - `_StreamState` captures `contextvars.copy_context()` at creation and runs its worker and any concurrent translation futures inside copies of that captured context so `evict_expired()` / `end_session()` / `shutdown()` never leak `bound_session_key()` across concurrent sessions.
-   - Per-stream bounded concurrent translation (`max_concurrency`, clamped `1..4`) runs inline when `1` and delivers strictly in FIFO order when `> 1`.
-   - Each enqueued chunk captures its `target_language`, `starts_in_code_fence`, `is_pure_code`, and read-only source `context` snapshot at enqueue time (`_QueuedChunk`). `update_settings()` reuses the existing `Translator` for all non-transport setting changes (`target_language`, `auto_detect_language`, `max_concurrency`, `drain_on_stream_end_ms`, `enabled`, `write_live_log`, `keep_history_count`).
+   - Per-stream bounded concurrent translation (`max_concurrency`, clamped `1..4`) runs inline when `1` and delivers strictly in FIFO order when `> 1`. When `adaptive_chunking: true` (default), Layer 1 Nagle pacing dispatches immediately when `in_flight == 0` (0ms TTFC), holds subsequent concurrent slots until `state.closed`, a skip chunk, `nagle_threshold`, or a barrier seal (code/blank/language/size cap), greedily coalesces compatible queued runs up to `buffer_max_chars` (`_pop_coalesced_locked`), and feeds EWMA translator latency (`alpha=0.25`) back into `chunker.push_slices(...)`.
+   - Each enqueued chunk captures its `target_language`, `starts_in_code_fence`, `is_pure_code`, and read-only source `context` snapshot at enqueue time (`_QueuedChunk`). `update_settings()` reuses the existing `Translator` for all non-transport setting changes (`target_language`, `auto_detect_language`, `adaptive_chunking`, `max_concurrency`, `drain_on_stream_end_ms`, `enabled`, `write_live_log`, `keep_history_count`).
    - `flush_idle_ms == 0` disables idle flushing consistently everywhere. `evict_expired()` inside `push_delta` is throttled (30 s), and sub-threshold deltas do not spuriously wake an already-running idle worker.
    - `on_stream_end` honors `drain_on_stream_end_ms` (`wait=True, timeout_s=ms/1000` when `> 0`, `wait=False` when `0`); `on_session_end` passes `wait=False`; `shutdown(wait=True)` runs in `_on_unload`.
    - The `(settings, translator)` snapshot is guarded by `self._config_lock`.
@@ -77,9 +77,9 @@ thinking_to/
 │   ├── __init__.py                 # package version (0.2.0)
 │   ├── settings.py                 # PluginSettings, required URL/lang, CLI display checks, API key warning
 │   ├── lang_detect.py              # language alias normalization & user-message language detection
-│   ├── chunker.py                  # incremental streaming buffer + ChunkSlice (code-fence/pure-code meta)
+│   ├── chunker.py                  # incremental streaming buffer + adaptive sizing + ChunkSlice meta
 │   ├── translator.py               # HTTP/1.1 keep-alive pool, proxy/redirect, circuit breaker, 400/422 cache
-│   ├── pipeline.py                 # per-session lang, contextvars isolation, bounded FIFO concurrency, output
+│   ├── pipeline.py                 # per-session lang, contextvars isolation, Nagle coalescing, FIFO concurrency
 │   └── store.py                    # SQLite (WAL, skipped migration, keep=0 skip) & resilient live.log rotation
 └── tests/
     ├── conftest.py

@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 DEFAULT_ENABLED = True
 DEFAULT_TRANSLATOR_MODEL = "openai/gpt-oss-120b"
 DEFAULT_BUFFER_MIN_CHARS = 120
-DEFAULT_BUFFER_MAX_CHARS = 450
+DEFAULT_BUFFER_MAX_CHARS = 600
+DEFAULT_ADAPTIVE_CHUNKING = True
 DEFAULT_FLUSH_IDLE_MS = 700
 DEFAULT_TIMEOUT_S = 6.0
 DEFAULT_PRESERVE_ORIGINAL_ON_ERROR = True
@@ -158,6 +159,7 @@ class PluginSettings:
     auto_detect_language: bool = DEFAULT_AUTO_DETECT_LANGUAGE
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
     drain_on_stream_end_ms: int = DEFAULT_DRAIN_ON_STREAM_END_MS
+    adaptive_chunking: bool = DEFAULT_ADAPTIVE_CHUNKING
     api_key: str = field(default="", repr=False)
 
     @property
@@ -383,11 +385,15 @@ def load_settings(
             minimum=MIN_DRAIN_ON_STREAM_END_MS,
             maximum=MAX_DRAIN_ON_STREAM_END_MS,
         ),
+        adaptive_chunking=_as_bool(
+            _raw_get("adaptive_chunking"), DEFAULT_ADAPTIVE_CHUNKING
+        ),
         api_key=resolved_api_key,
     )
 
 
 __all__ = [
+    "DEFAULT_ADAPTIVE_CHUNKING",
     "DEFAULT_AUTO_DETECT_LANGUAGE",
     "DEFAULT_BUFFER_MAX_CHARS",
     "DEFAULT_BUFFER_MIN_CHARS",

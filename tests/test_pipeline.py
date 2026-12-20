@@ -254,6 +254,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                     buffer_max_chars=80,
                     max_concurrency=2,
                     write_live_log=True,
+                    adaptive_chunking=False,
                 ),
                 translator=_StubTranslator(handle),
                 store=store,
@@ -439,6 +440,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                     buffer_min_chars=30,
                     buffer_max_chars=120,
                     write_live_log=True,
+                    adaptive_chunking=False,
                 ),
                 translator=rich,
                 store=store,
@@ -768,7 +770,11 @@ class TestReasoningPipelineObserver(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = _make_store(tmp)
             pipeline = ReasoningPipeline(
-                _make_settings(buffer_min_chars=30, buffer_max_chars=200),
+                _make_settings(
+                    buffer_min_chars=30,
+                    buffer_max_chars=200,
+                    adaptive_chunking=False,
+                ),
                 translator=_StubTranslator(flaky),
                 store=store,
                 output_writer=lambda _s: None,
@@ -819,6 +825,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                     buffer_max_chars=200,
                     preserve_original_on_error=False,
                     write_live_log=True,
+                    adaptive_chunking=False,
                 ),
                 translator=_StubTranslator(flaky),
                 store=store,
@@ -1014,6 +1021,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                     buffer_max_chars=200,
                     flush_idle_ms=40,
                     max_concurrency=2,
+                    adaptive_chunking=False,
                 ),
                 translator=_StubTranslator(handle),
                 store=store,
@@ -1135,6 +1143,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 pipeline.update_settings(
                     target_language="uk",
                     auto_detect_language=False,
+                    adaptive_chunking=False,
                     max_concurrency=3,
                     drain_on_stream_end_ms=500,
                     enabled=False,
@@ -1335,6 +1344,432 @@ class TestContextVarPropagation(unittest.TestCase):
                 stats = pipeline.get_stats()
                 self.assertEqual(stats["translated_chunks"], 2)
                 self.assertEqual(stats["skipped_chunks"], 1)
+            finally:
+                pipeline.shutdown()
+
+
+class TestAdaptiveCoalescingAndNagle(unittest.TestCase):
+    def test_nagle_immediate_chunk0_and_coalescing_eliminates_orphan_tail(self) -> None:
+        chunk1_entered = threading.Event()
+        release_chunk1 = threading.Event()
+        slot2_premature = threading.Event()
+        calls: list[str] = []
+        delivered: list[str] = []
+        lock = threading.Lock()
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            with lock:
+                calls.append(text)
+                call_num = len(calls)
+            if call_num == 1:
+                chunk1_entered.set()
+                release_chunk1.wait(timeout=2.0)
+            else:
+                if not release_chunk1.is_set():
+                    slot2_premature.set()
+            return TranslationResult(
+                text=f"[RU#{call_num}] {text}",
+                original_text=text,
+                latency_ms=100.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            # max=240, min=30 -> nagle_threshold = min(240, max(60, 180)) = 180
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    buffer_min_chars=30,
+                    buffer_max_chars=240,
+                    max_concurrency=2,
+                    adaptive_chunking=True,
+                ),
+                translator=_StubTranslator(handle),
+                store=store,
+                on_chunk_delivered=lambda _k, res: delivered.append(res.text),
+            )
+            try:
+                pipeline.start_stream("s-nagle", "st1")
+                c1 = "First chunk dispatches right away with zero delay. "
+                c2 = "Second chunk arrives while first is in flight. "
+                c3 = "Third chunk also queues while first runs. "
+                tail = "Short 14ch tail"
+                # Chunk 1 dispatches immediately (in_flight == 0 -> 0ms TTFC penalty).
+                pipeline.push_delta(c1, session_id="s-nagle", stream_id="st1")
+                self.assertTrue(chunk1_entered.wait(timeout=1.5))
+
+                # Enqueue Chunk 2, Chunk 3, and a 15-char orphan tail while Chunk 1 is in flight.
+                # Combined length = 47 + 42 + 15 = 104 < nagle_threshold (180), so Nagle holds them!
+                pipeline.push_delta(c2, session_id="s-nagle", stream_id="st1")
+                pipeline.push_delta(c3, session_id="s-nagle", stream_id="st1")
+                pipeline.push_delta(tail, session_id="s-nagle", stream_id="st1")
+                pipeline.flush_stream_buffer("s-nagle", "st1")
+
+                time.sleep(0.05)
+                self.assertFalse(
+                    slot2_premature.is_set(),
+                    "Nagle gate must hold sub-threshold queued chunks while Chunk 1 is in flight",
+                )
+
+                # Once Chunk 1 finishes, queued chunks + orphan tail coalesce into ONE call!
+                release_chunk1.set()
+                self.assertTrue(pipeline.end_stream("s-nagle", "st1", wait=True, timeout_s=2.0))
+
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0], c1)
+                self.assertEqual(calls[1], c2 + c3 + tail)
+                self.assertEqual(len(delivered), 2)
+                self.assertTrue(delivered[0].startswith("[RU#1]"))
+                self.assertTrue(delivered[1].startswith("[RU#2]"))
+            finally:
+                release_chunk1.set()
+                pipeline.shutdown()
+
+    def test_nagle_opens_slot2_at_threshold_while_chunk1_in_flight(self) -> None:
+        chunk1_entered = threading.Event()
+        slot2_entered = threading.Event()
+        release_chunk1 = threading.Event()
+        calls: list[str] = []
+        delivered: list[str] = []
+        lock = threading.Lock()
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            with lock:
+                calls.append(text)
+                idx = len(calls)
+            if idx == 1:
+                chunk1_entered.set()
+                release_chunk1.wait(timeout=2.0)
+            elif idx == 2:
+                slot2_entered.set()
+            return TranslationResult(
+                text=f"[RU#{idx}] {text}",
+                original_text=text,
+                latency_ms=50.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            # max=120, min=30 -> nagle_threshold = min(120, max(60, 90)) = 90
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    buffer_min_chars=30,
+                    buffer_max_chars=120,
+                    max_concurrency=2,
+                    adaptive_chunking=True,
+                ),
+                translator=_StubTranslator(handle),
+                store=store,
+                on_chunk_delivered=lambda _k, res: delivered.append(res.text),
+            )
+            try:
+                pipeline.start_stream("s-thresh", "st1")
+                c1 = "Chunk one enters slot one immediately. "
+                c2 = "Chunk two has forty-six characters in total. "  # 45 chars < 90
+                c3 = "Chunk three adds fifty more characters cleanly. "  # 48 chars -> total 93 >= 90 <= 120
+
+                pipeline.push_delta(c1, session_id="s-thresh", stream_id="st1")
+                self.assertTrue(chunk1_entered.wait(timeout=1.5))
+
+                pipeline.push_delta(c2, session_id="s-thresh", stream_id="st1")
+                time.sleep(0.04)
+                self.assertFalse(slot2_entered.is_set())
+
+                # Pushing c3 crosses nagle_threshold=90 -> slot 2 MUST open while c1 is still in flight!
+                pipeline.push_delta(c3, session_id="s-thresh", stream_id="st1")
+                self.assertTrue(
+                    slot2_entered.wait(timeout=1.5),
+                    "Slot 2 should open concurrently once queued run reaches nagle_threshold",
+                )
+                release_chunk1.set()
+                self.assertTrue(pipeline.end_stream("s-thresh", "st1", wait=True, timeout_s=2.0))
+
+                self.assertEqual(calls, [c1, c2 + c3])
+                self.assertEqual(len(delivered), 2)
+                self.assertTrue(delivered[0].startswith("[RU#1]"))
+                self.assertTrue(delivered[1].startswith("[RU#2]"))
+            finally:
+                release_chunk1.set()
+                pipeline.shutdown()
+
+    def test_nagle_barrier_sealing_on_pure_code_and_language_switch(self) -> None:
+        fence = chr(96) * 3
+
+        # Case A: pure code block seals preceding small prose chunk and never merges with it
+        chunk1_entered = threading.Event()
+        chunk2_entered = threading.Event()
+        release_chunk1 = threading.Event()
+        calls: list[tuple[str, str]] = []
+        delivered: list[TranslationResult] = []
+        lock = threading.Lock()
+
+        def handle_code_barrier(text: str, lang: str) -> TranslationResult:
+            with lock:
+                calls.append((text, lang))
+                idx = len(calls)
+            if idx == 1:
+                chunk1_entered.set()
+                release_chunk1.wait(timeout=2.0)
+            elif idx == 2:
+                chunk2_entered.set()
+            return TranslationResult(
+                text=f"[{lang}#{idx}] {text}",
+                original_text=text,
+                latency_ms=20.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            # max=300, min=30 -> nagle_threshold = 225
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    target_language="ru",
+                    buffer_min_chars=30,
+                    buffer_max_chars=300,
+                    max_concurrency=2,
+                    adaptive_chunking=True,
+                ),
+                translator=_StubTranslator(handle_code_barrier),
+                store=store,
+                on_chunk_delivered=lambda _k, res: delivered.append(res),
+            )
+            try:
+                pipeline.start_stream("s-bar", "st1")
+                p1 = "First prose sentence enters flight immediately. "
+                p2 = "Small prose before code block.\n"  # 31 chars < 225, ends at line start
+                code_blk = f"{fence}python\nx = 42\nprint(x)\n{fence}\n"
+
+                pipeline.push_delta(p1, session_id="s-bar", stream_id="st1")
+                self.assertTrue(chunk1_entered.wait(timeout=1.5))
+
+                pipeline.push_delta(p2, session_id="s-bar", stream_id="st1")
+                time.sleep(0.04)
+                self.assertFalse(chunk2_entered.is_set())
+
+                # Enqueueing pure code behind p2 seals p2 -> slot 2 dispatches p2 immediately!
+                pipeline.push_delta(code_blk, session_id="s-bar", stream_id="st1")
+                self.assertTrue(
+                    chunk2_entered.wait(timeout=1.5),
+                    "Pure code barrier behind p2 should seal p2 and bypass Nagle wait",
+                )
+                release_chunk1.set()
+                self.assertTrue(pipeline.end_stream("s-bar", "st1", wait=True, timeout_s=2.0))
+
+                self.assertEqual(calls, [(p1, "ru"), (p2, "ru")])
+                self.assertEqual(len(delivered), 3)
+                self.assertFalse(delivered[0].skipped)
+                self.assertFalse(delivered[1].skipped)
+                self.assertTrue(delivered[2].skipped)
+                self.assertEqual(delivered[2].text, code_blk)
+            finally:
+                release_chunk1.set()
+                pipeline.shutdown()
+
+        # Case B: language switch seals preceding small chunk and never merges across languages
+        lang_c1_entered = threading.Event()
+        lang_c2_entered = threading.Event()
+        lang_release = threading.Event()
+        lang_calls: list[tuple[str, str]] = []
+        lang_lock = threading.Lock()
+
+        def handle_lang_barrier(text: str, lang: str) -> TranslationResult:
+            with lang_lock:
+                lang_calls.append((text, lang))
+                idx = len(lang_calls)
+            if idx == 1:
+                lang_c1_entered.set()
+                lang_release.wait(timeout=2.0)
+            elif idx == 2:
+                lang_c2_entered.set()
+            return TranslationResult(
+                text=f"[{lang}] {text}",
+                original_text=text,
+                latency_ms=15.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    target_language="ru",
+                    buffer_min_chars=30,
+                    buffer_max_chars=300,
+                    max_concurrency=2,
+                    adaptive_chunking=True,
+                ),
+                translator=_StubTranslator(handle_lang_barrier),
+                store=store,
+            )
+            try:
+                pipeline.start_stream("s-lbar", "st1")
+                ru1 = "First Russian chunk enters slot one right away. "
+                ru2 = "Second small Russian chunk before switch. "
+                de3 = "Third chunk after session switches to German. "
+
+                pipeline.push_delta(ru1, session_id="s-lbar", stream_id="st1")
+                self.assertTrue(lang_c1_entered.wait(timeout=1.5))
+
+                pipeline.push_delta(ru2, session_id="s-lbar", stream_id="st1")
+                time.sleep(0.04)
+                self.assertFalse(lang_c2_entered.is_set())
+
+                # Switch session language to German and push de3 -> seals ru2!
+                pipeline.set_session_language("s-lbar", "de")
+                pipeline.push_delta(de3, session_id="s-lbar", stream_id="st1")
+                self.assertTrue(
+                    lang_c2_entered.wait(timeout=1.5),
+                    "Language change barrier should seal ru2 and open slot 2 immediately",
+                )
+                lang_release.set()
+                self.assertTrue(pipeline.end_stream("s-lbar", "st1", wait=True, timeout_s=2.0))
+
+                self.assertEqual(lang_calls, [(ru1, "ru"), (ru2, "ru"), (de3, "de")])
+            finally:
+                lang_release.set()
+                pipeline.shutdown()
+
+    def test_adaptive_chunking_false_disables_nagle_and_coalescing(self) -> None:
+        chunk1_entered = threading.Event()
+        chunk2_entered = threading.Event()
+        release_chunk1 = threading.Event()
+        calls: list[str] = []
+        lock = threading.Lock()
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            with lock:
+                calls.append(text)
+                idx = len(calls)
+            if idx == 1:
+                chunk1_entered.set()
+                release_chunk1.wait(timeout=2.0)
+            elif idx == 2:
+                chunk2_entered.set()
+            return TranslationResult(
+                text=f"[RU] {text}",
+                original_text=text,
+                latency_ms=10.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    buffer_min_chars=30,
+                    buffer_max_chars=300,
+                    max_concurrency=2,
+                    adaptive_chunking=False,
+                ),
+                translator=_StubTranslator(handle),
+                store=store,
+            )
+            try:
+                pipeline.start_stream("s-raw", "st1")
+                c1 = "Chunk one occupies slot one immediately. "
+                c2 = "Small chunk two dispatches right away. "
+                c3 = "Small chunk three stays separate too. "
+
+                pipeline.push_delta(c1, session_id="s-raw", stream_id="st1")
+                self.assertTrue(chunk1_entered.wait(timeout=1.5))
+
+                # With adaptive_chunking=False, small c2 enters slot 2 immediately!
+                pipeline.push_delta(c2, session_id="s-raw", stream_id="st1")
+                self.assertTrue(chunk2_entered.wait(timeout=1.5))
+
+                pipeline.push_delta(c3, session_id="s-raw", stream_id="st1")
+                release_chunk1.set()
+                self.assertTrue(pipeline.end_stream("s-raw", "st1", wait=True, timeout_s=2.0))
+
+                self.assertEqual(calls, [c1, c2, c3])
+            finally:
+                release_chunk1.set()
+                pipeline.shutdown()
+
+    def test_ewma_latency_tracking_and_feedback_into_chunker(self) -> None:
+        clock = _FakeClock(initial_ms=1000.0)
+        latencies = iter([400.0, 800.0])
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            if "fallback" in text:
+                return TranslationResult(
+                    text=text,
+                    original_text=text,
+                    fallback=True,
+                    latency_ms=9999.0,
+                    error="boom",
+                    target_language=lang,
+                )
+            lat = next(latencies, 500.0)
+            return TranslationResult(
+                text=f"[RU] {text}",
+                original_text=text,
+                latency_ms=lat,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    buffer_min_chars=120,
+                    buffer_max_chars=600,
+                    max_concurrency=1,
+                    adaptive_chunking=True,
+                ),
+                translator=_StubTranslator(handle),
+                store=store,
+                clock_ms=clock,
+            )
+            try:
+                self.assertIsNone(pipeline.ewma_latency_ms)
+
+                # 1. Successful translation (400ms) initializes ewma_latency_ms = 400.0
+                pipeline.push_delta("A" * 125 + ". ", session_id="s-lat", stream_id="st1")
+                pipeline.end_stream("s-lat", "st1", wait=True)
+                self.assertAlmostEqual(pipeline.ewma_latency_ms or 0.0, 400.0, places=4)
+
+                # 2. Fallback translation must NOT affect ewma_latency_ms
+                with self.assertLogs("thinking_to", level="WARNING"):
+                    pipeline.push_delta(
+                        "Trigger fallback " + "x" * 110 + ". ",
+                        session_id="s-lat",
+                        stream_id="st-fb",
+                    )
+                    pipeline.end_stream("s-lat", "st-fb", wait=True)
+                self.assertAlmostEqual(pipeline.ewma_latency_ms or 0.0, 400.0, places=4)
+
+                # 3. Skipped English chunk must NOT affect ewma_latency_ms
+                pipeline.set_session_language("s-skip", "en")
+                pipeline.push_delta("B" * 125 + ". ", session_id="s-skip", stream_id="st-en")
+                pipeline.end_stream("s-skip", "st-en", wait=True)
+                self.assertAlmostEqual(pipeline.ewma_latency_ms or 0.0, 400.0, places=4)
+
+                # 4. Second successful translation (800ms) updates: 0.25*800 + 0.75*400 = 500.0
+                pipeline.push_delta("C" * 125 + ". ", session_id="s-lat", stream_id="st2")
+                pipeline.end_stream("s-lat", "st2", wait=True)
+                self.assertAlmostEqual(pipeline.ewma_latency_ms or 0.0, 500.0, places=4)
+
+                # 5. Feedback into chunker: fast arrival (0.6 ch/ms) + ewma_latency=500ms ->
+                # little_target = 1.2 * 0.6 * 500 = 360 chars!
+                pipeline.start_stream("s-fbk", "st3")
+                state = pipeline._streams[("default", "s-fbk", "st3")]
+                # Chunk 0 emits at 120 chars (t=1000)
+                pipeline.push_delta("D" * 125 + ". ", session_id="s-fbk", stream_id="st3")
+                # Advance 200ms and push 120 chars -> ewma_rate = 0.6 chars/ms;
+                # sentence boundary at 120 chars MUST NOT emit because effective_min == 360!
+                clock.advance(200.0)
+                pipeline.push_delta("E" * 118 + ". ", session_id="s-fbk", stream_id="st3")
+                self.assertEqual(
+                    state.chunker.effective_min_chars(pipeline.ewma_latency_ms),
+                    360,
+                )
+                self.assertFalse(state.chunker.is_empty)
+                self.assertEqual(len(state.chunker), 120)
+
+                pipeline.end_stream("s-fbk", "st3", wait=True)
             finally:
                 pipeline.shutdown()
 

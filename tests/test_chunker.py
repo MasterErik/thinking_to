@@ -6,7 +6,11 @@ import unittest
 
 from dataclasses import FrozenInstanceError
 
-from thinking_to.chunker import ChunkSlice, ReasoningChunker
+from thinking_to.chunker import (
+    ChunkSlice,
+    DEFAULT_BUFFER_MAX_CHARS,
+    ReasoningChunker,
+)
 
 
 class TestReasoningChunkerValidation(unittest.TestCase):
@@ -674,6 +678,150 @@ class TestChunkSliceAndPureCode(unittest.TestCase):
         self.assertEqual(len(prose_out), 1)
         self.assertFalse(prose_out[0].starts_in_code_fence)
         self.assertFalse(prose_out[0].is_pure_code)
+
+
+class TestAdaptiveChunking(unittest.TestCase):
+    def test_default_buffer_max_chars_is_600_and_adaptive_default_true(self) -> None:
+        self.assertEqual(DEFAULT_BUFFER_MAX_CHARS, 600)
+        chunker = ReasoningChunker()
+        self.assertEqual(chunker.buffer_max_chars, 600)
+        self.assertTrue(chunker.adaptive_chunking)
+        self.assertIsNone(chunker.ewma_rate)
+        self.assertEqual(chunker.chunks_emitted, 0)
+
+    def test_chunk_0_uses_base_min_even_with_fast_rate_and_high_latency(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=120, buffer_max_chars=600)
+        # Stream 100 chars over 200ms (0.5 chars/ms) without yet reaching 120 chars.
+        chunker.push("A" * 10, now_ms=0.0)
+        for step in range(1, 10):
+            self.assertEqual(
+                chunker.push("a" * 10, now_ms=step * 25.0, translator_latency_ms=600.0),
+                [],
+            )
+        # Rate is now established (>=200ms elapsed), yet Chunk 0 has NOT emitted.
+        self.assertIsNotNone(chunker.ewma_rate)
+        self.assertEqual(chunker.chunks_emitted, 0)
+        self.assertEqual(chunker.effective_min_chars(translator_latency_ms=600.0), 120)
+
+        # Reaching 120 chars + sentence boundary emits Chunk 0 immediately (0ms TTFC penalty).
+        emitted = chunker.push(" " + "b" * 25 + ". Next", now_ms=250.0, translator_latency_ms=600.0)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(chunker.chunks_emitted, 1)
+        self.assertGreater(chunker.effective_min_chars(translator_latency_ms=600.0), 120)
+
+    def test_synchronous_pushes_stay_deterministic_below_200ms_window(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=30, buffer_max_chars=300)
+        s1 = "First complete sentence with enough chars. "
+        s2 = "Second complete sentence with enough chars. "
+        out1 = chunker.push(s1, now_ms=100.0, translator_latency_ms=500.0)
+        out2 = chunker.push(s2, now_ms=100.0, translator_latency_ms=500.0)
+        self.assertEqual(out1, [s1])
+        self.assertEqual(out2, [s2])
+        self.assertIsNone(chunker.ewma_rate)
+        self.assertEqual(chunker.chunks_emitted, 2)
+        self.assertEqual(chunker.effective_min_chars(translator_latency_ms=500.0), 30)
+
+    def test_progressive_ramp_and_littles_law_fast_vs_slow_clocks(self) -> None:
+        # 1. Fast producer: 600 chars/s = 0.6 chars/ms
+        fast = ReasoningChunker(buffer_min_chars=120, buffer_max_chars=600)
+        fast.push("S" * 120 + ". ", now_ms=0.0)  # Chunk 0 emitted, anchors window at t=0
+        self.assertEqual(fast.chunks_emitted, 1)
+        # Feed 120 chars over 200ms -> sample_rate = 120/200 = 0.6 chars/ms
+        fast.push("x" * 120, now_ms=200.0)
+        assert fast.ewma_rate is not None
+        self.assertAlmostEqual(fast.ewma_rate, 0.6, places=4)
+
+        # Without translator latency: progressive ramp 1.5x -> 2.0x -> 2.5x -> 2.5x
+        self.assertEqual(fast.effective_min_chars(None), 180)
+        fast._chunks_emitted = 2
+        self.assertEqual(fast.effective_min_chars(None), 240)
+        fast._chunks_emitted = 3
+        self.assertEqual(fast.effective_min_chars(None), 300)
+        fast._chunks_emitted = 4
+        self.assertEqual(fast.effective_min_chars(None), 300)
+
+        # With translator latency: Little's Law = 1.2 * 0.6 * 500 = 360
+        fast._chunks_emitted = 1
+        self.assertEqual(fast.effective_min_chars(500.0), 360)
+        # Very high latency clamps to soft_cap = int(0.75 * 600) = 450
+        self.assertEqual(fast.effective_min_chars(1000.0), 450)
+
+        # 2. Slow producer: 50 chars/s = 0.05 chars/ms
+        slow = ReasoningChunker(buffer_min_chars=120, buffer_max_chars=600)
+        slow.push("S" * 120 + ". ", now_ms=0.0)
+        slow.push("y" * 10, now_ms=200.0)  # 10 / 200 = 0.05 chars/ms
+        assert slow.ewma_rate is not None
+        self.assertAlmostEqual(slow.ewma_rate, 0.05, places=4)
+        # ramp_target = min(180, 0.05 * 1800 = 90) = 90; little_target = 1.2 * 0.05 * 450 = 27
+        # -> clamps to base_min (120) so slow models add 0ms latency!
+        self.assertEqual(slow.effective_min_chars(450.0), 120)
+
+        # 3. End-to-end streaming comparison: fast clock produces fewer, larger chunks than slow clock
+        sentences = [f"Sentence number {i:02d} explains a concrete reasoning step clearly. " for i in range(18)]
+        full_text = "".join(sentences)
+
+        fast_c = ReasoningChunker(buffer_min_chars=120, buffer_max_chars=600)
+        slow_c = ReasoningChunker(buffer_min_chars=120, buffer_max_chars=600)
+        fast_out: list[str] = []
+        slow_out: list[str] = []
+        t_fast = 0.0
+        t_slow = 0.0
+        for idx in range(0, len(full_text), 12):
+            piece = full_text[idx : idx + 12]
+            # Fast: 12 chars / 20ms = 600 chars/s; Slow: 12 chars / 240ms = 50 chars/s
+            fast_out.extend(fast_c.push(piece, now_ms=t_fast, translator_latency_ms=500.0))
+            slow_out.extend(slow_c.push(piece, now_ms=t_slow, translator_latency_ms=500.0))
+            t_fast += 20.0
+            t_slow += 240.0
+        fast_out.extend(fast_c.flush())
+        slow_out.extend(slow_c.flush())
+
+        self.assertEqual("".join(fast_out), full_text)
+        self.assertEqual("".join(slow_out), full_text)
+        self.assertLess(len(fast_out), len(slow_out))
+        for ch in fast_out:
+            self.assertLessEqual(len(ch), 600)
+
+    def test_idle_gap_over_2000ms_is_ignored_and_ewma_updates_smoothly(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=120, buffer_max_chars=600)
+        chunker.push("A" * 120 + ". ", now_ms=0.0)
+        # First window: 120 chars / 200ms = 0.6 chars/ms
+        chunker.push("b" * 120, now_ms=200.0)
+        assert chunker.ewma_rate is not None
+        self.assertAlmostEqual(chunker.ewma_rate, 0.6, places=4)
+
+        # Simulate a 3000ms thinking pause (> 2000ms) -> must NOT pollute ewma_rate!
+        chunker.push("c" * 10, now_ms=3200.0)
+        self.assertAlmostEqual(chunker.ewma_rate, 0.6, places=4)
+
+        # Subsequent valid 200ms window at 1.0 chars/ms updates via 0.3 * 1.0 + 0.7 * 0.6 = 0.72
+        chunker.push("d" * 200, now_ms=3400.0)
+        self.assertAlmostEqual(chunker.ewma_rate, 0.72, places=4)
+
+    def test_adaptive_chunking_false_disables_dynamic_threshold(self) -> None:
+        chunker = ReasoningChunker(
+            buffer_min_chars=120,
+            buffer_max_chars=600,
+            adaptive_chunking=False,
+        )
+        chunker.push("A" * 120 + ". ", now_ms=0.0)
+        chunker.push("b" * 120, now_ms=200.0)
+        self.assertEqual(chunker.chunks_emitted, 1)
+        self.assertIsNotNone(chunker.ewma_rate)
+        self.assertEqual(chunker.effective_min_chars(translator_latency_ms=800.0), 120)
+
+    def test_reset_clears_rate_and_chunks_emitted(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=120, buffer_max_chars=600)
+        chunker.push("A" * 120 + ". ", now_ms=0.0)
+        chunker.push("b" * 120, now_ms=200.0)
+        self.assertIsNotNone(chunker.ewma_rate)
+        self.assertEqual(chunker.chunks_emitted, 1)
+        self.assertGreater(chunker.effective_min_chars(500.0), 120)
+
+        chunker.reset()
+        self.assertIsNone(chunker.ewma_rate)
+        self.assertEqual(chunker.chunks_emitted, 0)
+        self.assertEqual(chunker.effective_min_chars(500.0), 120)
 
 
 if __name__ == "__main__":

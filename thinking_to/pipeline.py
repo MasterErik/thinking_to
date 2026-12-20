@@ -34,6 +34,7 @@ SessionKey = tuple[str, str]  # (hermes_home_key, session_id)
 DEFAULT_STREAM_TTL_S: float = 1800.0
 _EVICT_THROTTLE_MS: float = 30_000.0
 _CONTEXT_TAIL_MAX_CHARS: int = 160
+_LATENCY_EWMA_ALPHA: float = 0.25
 
 
 def _default_output_writer(_text: str) -> None:
@@ -249,6 +250,7 @@ class ReasoningPipeline:
         self._error_count = 0
         self._total_latency_ms = 0.0
         self._latency_samples = 0
+        self._ewma_latency_ms: Optional[float] = None
 
     @property
     def settings(self) -> PluginSettings:
@@ -259,6 +261,12 @@ class ReasoningPipeline:
     def store(self) -> ThoughtStore:
         """Return underlying :class:`ThoughtStore`."""
         return self._store
+
+    @property
+    def ewma_latency_ms(self) -> Optional[float]:
+        """Return EWMA latency (ms) of successful non-skipped translations, or ``None``."""
+        with self._stats_lock:
+            return self._ewma_latency_ms
 
     def _get_config(self) -> _PipelineConfig:
         with self._config_lock:
@@ -363,6 +371,7 @@ class ReasoningPipeline:
             buffer_min_chars=settings.buffer_min_chars,
             buffer_max_chars=settings.buffer_max_chars,
             flush_idle_ms=settings.flush_idle_ms,
+            adaptive_chunking=settings.adaptive_chunking,
         )
 
     def _get_or_create_stream(
@@ -507,9 +516,17 @@ class ReasoningPipeline:
             elif result.skipped:
                 self._skipped_chunks += 1
             else:
+                lat = max(0.0, float(result.latency_ms))
                 self._translated_chunks += 1
-                self._total_latency_ms += float(result.latency_ms)
+                self._total_latency_ms += lat
                 self._latency_samples += 1
+                if self._ewma_latency_ms is None:
+                    self._ewma_latency_ms = lat
+                else:
+                    self._ewma_latency_ms = (
+                        _LATENCY_EWMA_ALPHA * lat
+                        + (1.0 - _LATENCY_EWMA_ALPHA) * self._ewma_latency_ms
+                    )
         return result
 
     def _deliver_result(
@@ -602,6 +619,103 @@ class ReasoningPipeline:
                 exc,
             )
 
+    @staticmethod
+    def _is_skip_chunk(item: _QueuedChunk) -> bool:
+        """Return True when ``item`` bypasses the translator LLM."""
+        return (
+            not item.text.strip()
+            or item.is_pure_code
+            or _is_english_target(item.target_language)
+        )
+
+    def _front_coalescable_status_locked(
+        self,
+        state: _StreamState,
+        max_chars: int,
+    ) -> tuple[bool, int, bool]:
+        """Inspect front of ``state.queue`` and return ``(is_skip, run_len, is_sealed)``."""
+        first = state.queue[0]
+        if self._is_skip_chunk(first):
+            return True, len(first.text), True
+
+        run_len = len(first.text)
+        sealed = False
+        for idx in range(1, len(state.queue)):
+            nxt = state.queue[idx]
+            if (
+                self._is_skip_chunk(nxt)
+                or nxt.target_language != first.target_language
+                or run_len + len(nxt.text) > max_chars
+            ):
+                sealed = True
+                break
+            run_len += len(nxt.text)
+        return False, run_len, sealed
+
+    def _can_dispatch_more_locked(
+        self,
+        state: _StreamState,
+        cfg: PluginSettings,
+    ) -> bool:
+        """Return True when Nagle pacing permits opening another concurrent slot."""
+        if not state.queue:
+            return False
+        if not cfg.adaptive_chunking:
+            return True
+        if state.closed:
+            return True
+        is_skip, run_len, sealed = self._front_coalescable_status_locked(
+            state, cfg.buffer_max_chars
+        )
+        if is_skip or sealed:
+            return True
+        nagle_threshold = min(
+            cfg.buffer_max_chars,
+            max(2 * cfg.buffer_min_chars, int(0.75 * cfg.buffer_max_chars)),
+        )
+        return run_len >= nagle_threshold
+
+    def _pop_coalesced_locked(
+        self,
+        state: _StreamState,
+        max_chars: int,
+        *,
+        adaptive: Optional[bool] = None,
+    ) -> _QueuedChunk:
+        """Pop the next chunk, greedily coalescing compatible queued runs when adaptive."""
+        use_adaptive = (
+            self._get_config().settings.adaptive_chunking
+            if adaptive is None
+            else bool(adaptive)
+        )
+        first = state.queue.popleft()
+        if not use_adaptive or self._is_skip_chunk(first):
+            return first
+
+        parts = [first.text]
+        merged_len = len(first.text)
+        while state.queue:
+            nxt = state.queue[0]
+            if self._is_skip_chunk(nxt):
+                break
+            if nxt.target_language != first.target_language:
+                break
+            if merged_len + len(nxt.text) > max_chars:
+                break
+            state.queue.popleft()
+            parts.append(nxt.text)
+            merged_len += len(nxt.text)
+
+        if len(parts) == 1:
+            return first
+        return _QueuedChunk(
+            text="".join(parts),
+            target_language=first.target_language,
+            starts_in_code_fence=first.starts_in_code_fence,
+            is_pure_code=False,
+            context=first.context,
+        )
+
     def _process_chunk(
         self,
         state: _StreamState,
@@ -610,7 +724,7 @@ class ReasoningPipeline:
     ) -> TranslationResult:
         snap = cfg_snap if cfg_snap is not None else self._get_config()
         cfg = snap.settings
-        if not item.text.strip() or item.is_pure_code or _is_english_target(item.target_language):
+        if self._is_skip_chunk(item):
             result = self._make_skipped_result(cfg, item)
         else:
             result = self._translate_chunk(snap, item)
@@ -659,12 +773,28 @@ class ReasoningPipeline:
                     if in_flight and in_flight[0].is_done():
                         break
 
+                    cfg = self._get_config().settings
+                    max_conc = max(1, int(cfg.max_concurrency))
+
                     if state.queue and len(in_flight) < max_conc:
-                        available_slots = max_conc - len(in_flight)
-                        while state.queue and len(to_dispatch) < available_slots:
-                            to_dispatch.append(state.queue.popleft())
-                        state_closed_and_empty = state.closed and not state.queue
-                        break
+                        if not in_flight or self._can_dispatch_more_locked(state, cfg):
+                            pending_in_flight = len(in_flight)
+                            while state.queue and pending_in_flight < max_conc:
+                                if (
+                                    pending_in_flight > 0
+                                    and not self._can_dispatch_more_locked(state, cfg)
+                                ):
+                                    break
+                                item = self._pop_coalesced_locked(
+                                    state,
+                                    cfg.buffer_max_chars,
+                                    adaptive=cfg.adaptive_chunking,
+                                )
+                                to_dispatch.append(item)
+                                if not self._is_skip_chunk(item) or pending_in_flight > 0:
+                                    pending_in_flight += 1
+                            state_closed_and_empty = state.closed and not state.queue
+                            break
 
                     if state.closed and not state.queue and not in_flight:
                         state.worker_started = False
@@ -672,7 +802,7 @@ class ReasoningPipeline:
                         should_exit = True
                         break
 
-                    flush_idle_ms = self._get_config().settings.flush_idle_ms
+                    flush_idle_ms = cfg.flush_idle_ms
                     if (
                         not state.closed
                         and flush_idle_ms > 0
@@ -689,12 +819,10 @@ class ReasoningPipeline:
                                 continue
                         remaining_ms = max(1.0, flush_idle_ms - elapsed_ms)
                         state.cond.wait(timeout=remaining_ms / 1000.0)
-                        max_conc = max(1, int(self._get_config().settings.max_concurrency))
                         continue
 
                     if in_flight:
                         state.cond.wait()
-                        max_conc = max(1, int(self._get_config().settings.max_concurrency))
                         continue
 
                     # Self-terminate once queue, in_flight, and pending buffer are empty
@@ -714,11 +842,7 @@ class ReasoningPipeline:
             for idx, item in enumerate(to_dispatch):
                 cfg_snap = self._get_config()
                 cfg = cfg_snap.settings
-                skip_llm = (
-                    not item.text.strip()
-                    or item.is_pure_code
-                    or _is_english_target(item.target_language)
-                )
+                skip_llm = self._is_skip_chunk(item)
                 if skip_llm:
                     skipped_res = self._make_skipped_result(cfg, item)
                     if not in_flight:
@@ -869,6 +993,8 @@ class ReasoningPipeline:
         key = self._resolve_key(session_id, stream_id, hermes_home_key)
         state = self._get_or_create_stream(key, now_ms, cfg)
         eff_lang = self._effective_language(key[0], key[1], cfg)
+        with self._stats_lock:
+            ewma_latency_ms = self._ewma_latency_ms
 
         with state.cond:
             if state.closed:
@@ -876,7 +1002,11 @@ class ReasoningPipeline:
             state.last_activity_ms = now_ms
             state.target_language = eff_lang
             was_empty = state.chunker.is_empty
-            slices = state.chunker.push_slices(delta, now_ms=now_ms)
+            slices = state.chunker.push_slices(
+                delta,
+                now_ms=now_ms,
+                translator_latency_ms=ewma_latency_ms,
+            )
             if slices:
                 self._ensure_worker_started(state)
                 for sl in slices:

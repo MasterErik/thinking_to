@@ -54,7 +54,7 @@ config_schema:
     description: "Minimum buffered characters before emitting at a sentence or paragraph boundary."
   buffer_max_chars:
     type: integer
-    default: 450
+    default: 600
     description: "Maximum buffered characters before forcing a split."
   flush_idle_ms:
     type: integer
@@ -88,3 +88,7 @@ config_schema:
     type: integer
     default: 0
     description: "Optional bounded wait in milliseconds on on_stream_end to let in-flight translations finish (clamped 0..10000; 0 keeps wait=False)."
+  adaptive_chunking:
+    type: boolean
+    default: true
+    description: "Enable hybrid adaptive chunk coalescing (Nagle queue pacing + rate/latency-aware chunk sizing)."
