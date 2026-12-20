@@ -5,72 +5,86 @@ Documentation: [docs/architecture.md](docs/architecture.md).
 
 ## 1. Purpose
 
-`thinking_to` is a standalone external **observer-only** plugin for **Hermes Agent** (Plugin Manifest v2, Python 3.11+, pure stdlib, compatible with `plugins.isolation: in_process` and `host`).
-It translates LLM internal reasoning streams (`kind="reasoning"`) into a target language (default: `ru`) in real time using a fast translator model (default: `openai/gpt-oss-120b`) over a required OpenAI-compatible `translator_url`.
+`thinking_to` is a standalone external plugin for **Hermes Agent (`hermes-cli`)** (Plugin Manifest v2, Python 3.11+, pure stdlib, no core patches).
+It translates LLM internal reasoning streams (`kind="reasoning"`) into a required `target_language` in real time using a fast translator model (default: `openai/gpt-oss-120b`) over a required OpenAI-compatible `translator_url`, and delivers every translated chunk in full to the bound session via `ctx.post_message`.
 
 ## 2. Critical Invariants (Do Not Break)
 
 1. **Unmodified provider history and API signatures:**
-   - The plugin operates strictly in `observer` mode (no core patches, no response rewriting).
+   - No core patches and no `transform_reasoning_display` hook.
    - Original message fields (`assistant_msg["reasoning"]`, Gemini `thoughtSignature`, Anthropic `thinking`/`signature`, Bedrock/OpenAI `reasoningContent`) sent back on the next turn are **never modified**.
-2. **Recursion protection:**
-   - Translator requests run directly via single-shot HTTP POST (`http.client`, `Connection: close`, outside `AIAgent`), with no `reasoning_callback`, wrapping source text in `<text>...</text>`, and disabling translator reasoning (`reasoning_effort: "none"` and `reasoning: {"enabled": False}` in `auto` mode, with sequential HTTP 400 retry and per-`(endpoint, model)` rejected-key cache).
+2. **Dynamic CLI `show_reasoning: false` activation gate & 0-warnings manifest contract:**
+   - Built for `hermes-cli` (`plugins.isolation: in_process` required for `ctx.post_message`, which routes strictly to the calling session via `bound_session_key()`).
+   - `register(ctx)` **always** registers all 5 manifest hooks, `set_thinking_language`, `/thinking-to`, and `on_unload` so `hermes plugins validate` and `hermes plugins doctor` pass with `0 warnings`.
+   - `resolve_cli_show_reasoning()` checks `display.platforms.cli.show_reasoning` → `display.show_reasoning` → `True` dynamically at runtime. While `True`, `register(ctx)` logs a startup warning, hooks no-op, the tool returns `{"ok": False, "error": ...}`, and `/thinking-to status` reports `thinking-to: inactive`. Flipping `show_reasoning` to `False` activates the plugin seamlessly without restart.
+   - `install.py` configures `display.platforms.cli.show_reasoning=false` and `plugins.stream_reasoning_deltas=true` via `hermes config set`.
+3. **Full session-isolated output without disabling flags:**
+   - There is no `mode` flag or flag disabling output. When enabled and active, translated chunks (and non-blank skipped/fallback chunks) are sent verbatim inside a `[thinking]` block to the bound session via `ctx.post_message` under `_output_lock` with no truncation.
+   - `header_emitted` lives on `_StreamState` and is NOT reset on worker idle self-termination (only dropped when the stream closes), preventing repeated `[thinking]` headers after idle pauses and eliminating `start_stream` collision races.
+   - Whitespace-only chunks increment `_skipped_chunks` and notify `on_chunk_delivered`, but are NOT emitted to screen or recorded in `ThoughtStore` / `live.log`.
+   - Classic `hermes-cli` renders `ctx.post_message` notices at turn end via `_flush_credit_notices()`. Each chunk is posted once (not via `handle.edit`) because classic `hermes-cli` appends every notice instead of deduplicating by key.
+4. **Recursion protection & HTTP hardening:**
+   - Translator requests run directly via thread-local HTTP/1.1 keep-alive connections (`http.client`, outside `AIAgent`, no `reasoning_callback`) with 1-time stale-socket reconnect+retry, HTTP/HTTPS proxy support, safe `307`/`308` redirect handling (max 2 hops, cross-origin `Authorization` stripped), single wall-clock `timeout_s` deadline across retries, response body cap (`2 MiB`), automatic `max_tokens` cap, and a thread-safe circuit breaker (`circuit_open`).
+   - Source text is wrapped in collision-free `<text>...</text>` tags (with optional read-only `<context>...</context>` continuity block and `in_code_fence` preservation guidance), and translator reasoning is disabled (`reasoning_effort: "none"` and `reasoning: {"enabled": False}` in `auto` mode, with sequential HTTP `400`/`422` retry inspecting up to 4096 bytes and per-`(endpoint, model)` rejected-key cache).
    - When the main model emits no `kind="reasoning"` deltas, the plugin makes zero translator requests.
-3. **Required `translator_url` and strict secrets:**
-   - `translator_url` is always required; **no** silent fallback to unrelated `auxiliary.*` blocks in `config.yaml`. When missing or invalid, the plugin logs a warning, reports it in `/thinking-to status` / `on`, and skips stream work.
-   - Secrets are resolved strictly via `agent.secret_scope.get_secret` (using `api_key_env`). Never store plaintext `api_key` in `config.yaml`/`plugin.yaml`, never read `os.environ` directly, and always keep `repr=False` on `api_key` fields.
-4. **Skip without LLM only for blank text and `en`:**
-   - There is no separate reasoning language detector module. A chunk is skipped in 0 ms (`skipped=True`) only when blank or when the primary subtag of `target_language` is `"en"`.
-5. **Fail-open by default:**
-   - Network errors, HTTP errors, timeouts (`timeout_s`), or malformed responses never block the main stream and (when `preserve_original_on_error: true`) return the original text (`fallback=True`).
-6. **Preserve code, paths, and identifiers:**
-   - The translator system prompt and `chunker.py` (incremental scan, code-fence and inline-backtick awareness) must preserve filenames, Windows/POSIX paths, CLI commands, symbol/variable names, JSON keys, and fenced code blocks ```` ```...``` ````.
-7. **Strict FIFO ordering, non-blocking hooks, and thread safety:**
-   - Buffers and queues are keyed by `(hermes_home_key, session_id, stream_id)` (a monotonic per-session `stream_seq` is generated when `stream_id`/`turn_id` are absent).
-   - Each enqueued chunk captures its `target_language` snapshot at enqueue time (`_QueuedChunk`), and `update_settings()` reuses the existing `Translator` when only `target_language` changes.
-   - Workers self-terminate once both queue and pending buffer are empty; `on_stream_end` and `on_session_end` pass `wait=False` (`shutdown(wait=True)` runs only in `_on_unload`).
+5. **Required `translator_url` + `target_language` and strict secrets:**
+   - Both `translator_url` and `target_language` are required; **no** default language and **no** silent fallback to unrelated `auxiliary.*` blocks in `config.yaml` (dead `llm_client` / `auxiliary_task` paths are removed). When either is missing or invalid, the plugin logs a warning, reports it in `/thinking-to status` / `on`, and skips stream work.
+   - Secrets are resolved strictly via `agent.secret_scope.get_secret` (using `api_key_env`). Never store plaintext `api_key` in `config.yaml`/`plugin.yaml`, never read `os.environ` directly, and always keep `repr=False` on `api_key` fields. `api_key_missing_warning()` surfaces unset secrets at startup and in `/thinking-to status`.
+6. **Zero-LLM skip rules:**
+   - A chunk is skipped in 0 ms (`skipped=True`) when blank, when `ChunkSlice.is_pure_code` is `True` (pure fenced code block), or when the primary subtag of effective `target_language` is `"en"`.
+   - `thinking_to/lang_detect.py` detects **user message** language in `pre_llm_call` (not reasoning chunks) when `auto_detect_language: true`, storing per-session overrides (`set_session_language`) isolated from other sessions.
+7. **Fail-open with explicit error logging:**
+   - Network errors, HTTP errors, timeouts (`timeout_s`), circuit-breaker open state, or malformed responses never block the main stream and (when `preserve_original_on_error: true`) return the original text (`fallback=True`).
+   - Every fallback, worker exception (`preserve_original_on_error=False`), and `ThoughtStore` / `live.log` failure logs `logger.warning(...)` so errors (e.g. Groq HTTP `429`) are visible in `errors.log`.
+8. **Preserve code, paths, and identifiers:**
+   - The translator system prompt and `chunker.py` (incremental scan, bounded `_hard_split_index`, CJK/quote sentence boundaries, `ChunkSlice` code-fence and `is_pure_code` metadata) must preserve filenames, Windows/POSIX paths, CLI commands, symbol/variable names, JSON keys, and fenced code blocks ```` ```...``` ````.
+9. **Strict FIFO ordering, bounded concurrency, context isolation, and thread safety:**
+   - Buffers and queues are keyed by `(hermes_home_key, session_id, stream_id)` (a monotonic per-session `seq-N` is generated when `stream_id`/`turn_id` are absent; `on_stream_delta(kind="text")` fast-paths without allocating `seq-N` when no reasoning is pending; `on_stream_end` handles `turn_id` vs `turn_id:iteration` mismatches; `on_session_end` prunes all per-session runtime state and language overrides).
+   - `_StreamState` captures `contextvars.copy_context()` at creation and runs its worker and any concurrent translation futures inside copies of that captured context so `evict_expired()` / `end_session()` / `shutdown()` never leak `bound_session_key()` across concurrent sessions.
+   - Per-stream bounded concurrent translation (`max_concurrency`, clamped `1..4`) runs inline when `1` and delivers strictly in FIFO order when `> 1`.
+   - Each enqueued chunk captures its `target_language`, `starts_in_code_fence`, `is_pure_code`, and read-only source `context` snapshot at enqueue time (`_QueuedChunk`). `update_settings()` reuses the existing `Translator` for all non-transport setting changes (`target_language`, `auto_detect_language`, `max_concurrency`, `drain_on_stream_end_ms`, `enabled`, `write_live_log`, `keep_history_count`).
+   - `flush_idle_ms == 0` disables idle flushing consistently everywhere. `evict_expired()` inside `push_delta` is throttled (30 s), and sub-threshold deltas do not spuriously wake an already-running idle worker.
+   - `on_stream_end` honors `drain_on_stream_end_ms` (`wait=True, timeout_s=ms/1000` when `> 0`, `wait=False` when `0`); `on_session_end` passes `wait=False`; `shutdown(wait=True)` runs in `_on_unload`.
    - The `(settings, translator)` snapshot is guarded by `self._config_lock`.
-   - `ThoughtStore.close()` closes only connections created by `ThoughtStore` itself (or via `db_factory`) and never closes external `db_conn` or `plugin_db()` handles.
+   - `ThoughtStore` skips SQLite writes when `keep_history_count == 0`, sets `WAL` + `busy_timeout=5000` on owned connections, handles Windows `live.log` rotation `PermissionError` gracefully, and never closes external `db_conn` or `plugin_db()` handles.
 
-## 3. Hermes Plugin SDK Contract & Isolation (`host` / `in_process`)
+## 3. Hermes Plugin SDK Contract
 
-The plugin must pass `hermes plugins validate` with `ok: true`, `host_ready: true`, and `0 warnings`, and work under `plugins.isolation: host`.
+The plugin must pass `hermes plugins validate` with `ok: true` and `0 warnings`, and `hermes plugins doctor . --ci` with `0 WARN`.
 
-- **Public Plugin API only:**
-  - Manifest `plugin.yaml` (`manifest_version: 2`, `name: thinking-to`, 5 `provides_hooks`, 1 `provides_tools`).
-  - Config: `ctx.get_config(key, default)` / `ctx.set_config(key, value)` (`plugins.entries.thinking-to.settings.*`).
-  - Hooks: `on_stream_start`, `on_stream_delta`, `on_stream_end`, `on_session_end`, `pre_llm_call` (pure observer returning `None`, auto-detects user message language).
-  - Tool: `set_thinking_language` (toolset `"thinking_to"`).
-  - Command: `/thinking-to <status | last [N] [session_id] | on | off | lang <code>>`.
-  - Persistent storage and live logs: `plugins.plugin_storage` (`plugin_data_dir("thinking-to")`, `plugin_db("thinking-to")`). Never write state into the plugin install directory.
-  - Secrets: `agent.secret_scope.get_secret(...)`.
-  - Worker threads: `agent.memory_provider.spawn_context_thread` (or explicit `contextvars.copy_context()`).
-  - Runtime singleton: `plugins.plugin_utils.SingletonSlot`.
-- **Dynamic language switching (3 mechanisms):**
-  1. Tool `set_thinking_language` (validates, updates runtime, persists via `ctx.set_config`).
-  2. Hook `pre_llm_call` (lightweight stdlib detector without raw backtick literals in regexes; updates runtime transiently without overwriting `config.yaml`).
-  3. Command `/thinking-to lang <code>` (validates, updates runtime, persists via `ctx.set_config`).
+- **Manifest `plugin.yaml`:** `manifest_version: 2`, `name: thinking-to`, `version: "0.2.0"`, 5 `provides_hooks`, 1 `provides_tools`.
+- **Config:** `ctx.get_config(key, default)` / `ctx.set_config(key, value)` (`plugins.entries.thinking-to.settings.*`), plus read-only check of `display.platforms.cli.show_reasoning`, `display.show_reasoning`, and `plugins.stream_reasoning_deltas`.
+- **Hooks:** `on_stream_start`, `on_stream_delta`, `on_stream_end`, `on_session_end`, `pre_llm_call` (pure observer returning `None`, per-session user language auto-detection).
+- **Tool:** `set_thinking_language` (toolset `"thinking_to"`).
+- **Command:** `/thinking-to <status | last [N] [session_id] | on | off | lang <code>>`.
+- **Persistent storage and live logs:** `plugins.plugin_storage` (`plugin_data_dir("thinking-to")`, `plugin_db("thinking-to")`). Never write state into the plugin install directory.
+- **Secrets:** `agent.secret_scope.get_secret(...)`.
+- **Worker threads:** `agent.memory_provider.spawn_context_thread` (or explicit `contextvars.copy_context()`).
+- **Runtime singleton:** `plugins.plugin_utils.SingletonSlot`.
 
 ## 4. Project Structure
 
 ```text
 thinking_to/
 ├── AGENTS.md                       # repository guidelines
-├── plugin.yaml                     # manifest v2 (name: thinking-to, 5 hooks, 1 tool)
+├── install.py                      # helper setting CLI show_reasoning=false & stream_reasoning_deltas=true
+├── plugin.yaml                     # manifest v2 (name: thinking-to, 0.2.0, 5 hooks, 1 tool)
 ├── README.md                       # user setup, config.yaml, commands
-├── __init__.py                     # entry point register(ctx), hooks, tool, /thinking-to
+├── __init__.py                     # entry point register(ctx), dynamic gate, hooks, tool, /thinking-to
 ├── docs/
 │   └── architecture.md             # entry points, invariants, and data flow
 ├── thinking_to/
-│   ├── __init__.py
-│   ├── settings.py                 # PluginSettings, translator_url/lang validation, secret_scope
-│   ├── chunker.py                  # incremental streaming buffer + code-fence metadata
-│   ├── translator.py               # single-shot HTTP client, <text> tags, URL norm, 400 retry cache
-│   ├── pipeline.py                 # observer-only FIFO queues, _config_lock, auto-exit worker
-│   └── store.py                    # SQLite (skipped migration) and live.log rotation
+│   ├── __init__.py                 # package version (0.2.0)
+│   ├── settings.py                 # PluginSettings, required URL/lang, CLI display checks, API key warning
+│   ├── lang_detect.py              # language alias normalization & user-message language detection
+│   ├── chunker.py                  # incremental streaming buffer + ChunkSlice (code-fence/pure-code meta)
+│   ├── translator.py               # HTTP/1.1 keep-alive pool, proxy/redirect, circuit breaker, 400/422 cache
+│   ├── pipeline.py                 # per-session lang, contextvars isolation, bounded FIFO concurrency, output
+│   └── store.py                    # SQLite (WAL, skipped migration, keep=0 skip) & resilient live.log rotation
 └── tests/
     ├── conftest.py
     ├── test_chunker.py
+    ├── test_lang_detect.py
     ├── test_translator.py
     ├── test_pipeline.py
     ├── test_settings_store.py
@@ -82,7 +96,7 @@ thinking_to/
 - **Testing:**
   - Cover all changes with unit tests in `tests/` (local mock HTTP servers for `translator.py`, no real network calls).
   - Run tests: `uv run --with pytest python -m pytest -q`.
-  - Validate with Hermes: `hermes plugins validate . --json` (expect `ok: true`, `host_ready: true`, `warnings: []`) and `hermes plugins doctor . --ci`.
+  - Validate with Hermes: `hermes plugins validate . --json` and `hermes plugins doctor . --ci`.
 - **Security & Hermes scanner:**
   - Do not use raw backtick literals inside regexes (use `chr(96)` or character-by-character parsing) to avoid `inline_shell_exec` false positives in the Hermes scanner.
 - **Repository hygiene:**

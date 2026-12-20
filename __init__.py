@@ -1,15 +1,15 @@
 """Hermes Agent plugin entry point for ``thinking-to``.
 
-Translates LLM internal reasoning streams into a configured target language
-using only the Hermes Public Plugin API (compatible with both ``in_process``
-and ``host`` plugin isolation).
+Translates LLM internal reasoning streams into a required target language
+for ``hermes-cli`` using only the Hermes Public Plugin API. Requires
+``plugins.isolation: in_process`` so ``ctx.post_message`` can deliver full
+translated reasoning blocks to the exact bound CLI session.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 import sys
 import threading
 from datetime import datetime, timezone
@@ -20,11 +20,19 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
+from thinking_to.lang_detect import (
+    detect_user_language,
+    extract_user_text,
+    normalize_language_input,
+    primary_lang,
+)
 from thinking_to.pipeline import ReasoningPipeline, StreamKey
 from thinking_to.settings import (
+    format_show_reasoning_required_message,
     get_hermes_home_key,
     load_settings,
-    validate_language_code,
+    resolve_cli_show_reasoning,
+    resolve_stream_reasoning_deltas,
 )
 
 logger = logging.getLogger("thinking_to")
@@ -61,173 +69,6 @@ except ImportError:  # pragma: no cover - fallback for standalone unit tests
                 self._set = False
 
 
-_BACKTICK = chr(96)
-_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
-_WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\[^\s,;()\"']+")
-_POSIX_PATH_RE = re.compile(r"(?:^|\s)/[^\s,;()\"']+")
-
-_LANGUAGE_ALIASES: dict[str, str] = {
-    "russian": "ru",
-    "русский": "ru",
-    "english": "en",
-    "английский": "en",
-    "ukrainian": "uk",
-    "українська": "uk",
-    "украинский": "uk",
-    "belarusian": "be",
-    "беларуская": "be",
-    "белорусский": "be",
-    "bulgarian": "bg",
-    "български": "bg",
-    "serbian": "sr",
-    "српски": "sr",
-    "german": "de",
-    "deutsch": "de",
-    "немецкий": "de",
-    "french": "fr",
-    "français": "fr",
-    "francais": "fr",
-    "французский": "fr",
-    "spanish": "es",
-    "español": "es",
-    "espanol": "es",
-    "испанский": "es",
-    "italian": "it",
-    "italiano": "it",
-    "итальянский": "it",
-    "portuguese": "pt",
-    "português": "pt",
-    "portugues": "pt",
-    "португальский": "pt",
-    "polish": "pl",
-    "polski": "pl",
-    "польский": "pl",
-    "dutch": "nl",
-    "nederlands": "nl",
-    "swedish": "sv",
-    "svenska": "sv",
-    "czech": "cs",
-    "čeština": "cs",
-    "cestina": "cs",
-    "finnish": "fi",
-    "suomi": "fi",
-    "norwegian": "no",
-    "norsk": "no",
-    "danish": "da",
-    "dansk": "da",
-    "greek": "el",
-    "ελληνικά": "el",
-    "turkish": "tr",
-    "türkçe": "tr",
-    "turkce": "tr",
-    "romanian": "ro",
-    "română": "ro",
-    "hungarian": "hu",
-    "magyar": "hu",
-    "catalan": "ca",
-    "català": "ca",
-    "chinese": "zh",
-    "中文": "zh",
-    "汉语": "zh",
-    "китайский": "zh",
-    "japanese": "ja",
-    "日本語": "ja",
-    "японский": "ja",
-    "korean": "ko",
-    "한국어": "ko",
-    "корейский": "ko",
-    "arabic": "ar",
-    "العربية": "ar",
-    "арабский": "ar",
-    "hebrew": "he",
-    "עברית": "he",
-    "иврит": "he",
-    "hindi": "hi",
-    "हिन्दी": "hi",
-    "vietnamese": "vi",
-    "thai": "th",
-    "indonesian": "id",
-}
-
-_UK_CHARS = frozenset("іїєґ")
-_RU_CHARS = frozenset("ыэёъ")
-_UK_STOPWORDS = frozenset({
-    "що", "це", "який", "яка", "які", "будь", "ласка", "також", "або", "чи",
-    "якщо", "можна", "потрібно", "зроби", "зробити", "перевір", "дякую",
-    "привіт", "поясни", "чому", "цей", "ця", "для", "про", "але", "від",
-    "під", "після", "працює", "змінити", "скажи", "допоможи",
-})
-_RU_STOPWORDS = frozenset({
-    "что", "это", "этот", "эта", "эти", "как", "для", "пожалуйста", "нужно",
-    "надо", "можно", "сделай", "проверь", "привет", "спасибо", "или", "если",
-    "только", "почему", "объясни", "работает", "помоги", "между", "после",
-    "перед", "здесь", "там", "когда", "где", "уже", "еще", "тоже", "давай",
-    "файл", "код", "ошибка", "исправь",
-})
-
-_LATIN_STOPWORDS: dict[str, frozenset[str]] = {
-    "en": frozenset({
-        "the", "and", "for", "that", "this", "with", "from", "have", "what",
-        "when", "where", "which", "how", "why", "please", "explain", "check",
-        "between", "these", "those", "does", "will", "would", "could", "should",
-        "about", "into", "is", "are", "was", "were", "can", "you", "your",
-        "help", "make", "need", "show", "tell", "there", "their", "not", "but",
-    }),
-    "de": frozenset({
-        "der", "die", "das", "und", "ist", "ein", "eine", "einen", "einem",
-        "einer", "ich", "mir", "mich", "wie", "was", "warum", "bitte", "nicht",
-        "mit", "von", "für", "auf", "bei", "nach", "über", "dieser", "diese",
-        "dieses", "kann", "kannst", "erkläre", "zeige", "prüfe", "wenn", "oder",
-        "aber", "auch", "sind", "werden", "wird", "haben", "hilf", "funktioniert",
-    }),
-    "fr": frozenset({
-        "le", "la", "les", "des", "une", "est", "sont", "que", "qui", "pour",
-        "dans", "sur", "avec", "sans", "pas", "plus", "comment", "pourquoi",
-        "cette", "cet", "ces", "mon", "ton", "son", "nous", "vous", "mais",
-        "donc", "explique", "expliquez", "moi", "merci", "bonjour", "aider",
-        "peux", "pouvez", "fichier", "fonction", "fonctionne", "entre", "fait",
-    }),
-    "es": frozenset({
-        "el", "la", "los", "las", "un", "una", "es", "son", "que", "por",
-        "para", "con", "sin", "como", "cómo", "porque", "este", "esta", "estos",
-        "estas", "favor", "hola", "gracias", "puedes", "explica", "revisa",
-        "ayuda", "pero", "más", "también", "entre", "sobre", "desde", "hacer",
-        "archivo", "función", "funciona", "en", "del", "al", "qué", "cuál",
-    }),
-    "it": frozenset({
-        "il", "lo", "la", "gli", "le", "un", "una", "che", "per", "con",
-        "come", "perché", "questo", "questa", "questi", "sono", "del", "della",
-        "degli", "delle", "non", "più", "anche", "grazie", "ciao", "spiega",
-        "controlla", "puoi", "favore", "tra", "sul", "sulla", "nel", "nella",
-    }),
-    "pt": frozenset({
-        "o", "a", "os", "as", "um", "uma", "que", "para", "com", "sem",
-        "como", "porque", "este", "esta", "esse", "essa", "isso", "não", "mais",
-        "também", "entre", "sobre", "por", "favor", "obrigado", "olá", "pode",
-        "explica", "verifique", "ajuda", "dos", "das", "nos", "nas", "pela",
-    }),
-    "pl": frozenset({
-        "i", "oraz", "nie", "jest", "są", "że", "jak", "dlaczego", "dla",
-        "proszę", "możesz", "wyjaśnij", "sprawdź", "pomóż", "ten", "ta", "to",
-        "tego", "tym", "z", "na", "w", "do", "od", "po", "czy", "ale", "lub",
-        "bardzo", "dziękuję", "cześć", "plik", "funkcja", "działa",
-    }),
-    "nl": frozenset({
-        "de", "het", "een", "van", "en", "is", "zijn", "dat", "dit", "deze",
-        "voor", "met", "niet", "maar", "ook", "hoe", "waarom", "wat", "als",
-        "kun", "kunt", "leg", "uit", "controleer", "alsjeblieft", "bedankt",
-        "naar", "over", "onder", "tussen", "bestand", "functie", "werkt",
-    }),
-}
-
-_LATIN_DIACRITICS: dict[str, frozenset[str]] = {
-    "de": frozenset("äöüß"),
-    "fr": frozenset("éèêëàâçîïôùûœ"),
-    "es": frozenset("ñ¿¡"),
-    "pl": frozenset("łąęćńśźż"),
-    "pt": frozenset("ãõç"),
-}
-
 _SET_LANGUAGE_TOOL_SCHEMA: dict[str, Any] = {
     "name": "set_thinking_language",
     "description": (
@@ -251,184 +92,17 @@ _SET_LANGUAGE_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
-def _primary_lang(code: str) -> str:
-    return (code or "").strip().lower().replace("_", "-").split("-", 1)[0]
-
-
-def _normalize_language_input(raw: Any) -> tuple[Optional[str], Optional[str]]:
-    """Normalize a language code or common name; return ``(code, error)``."""
-    text = str(raw or "").strip()
-    if not text:
-        return None, "language must not be empty."
-    low = text.lower()
-    if low in _LANGUAGE_ALIASES:
-        return _LANGUAGE_ALIASES[low], None
-    normalized = low.replace("_", "-")
-    err = validate_language_code(normalized)
-    if err is not None:
-        return None, err
-    return normalized, None
-
-
-def _strip_code_spans(text: str) -> str:
-    """Remove triple-quoted and inline code spans without regex backtick literals."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_fence = False
-    in_inline = False
-
-    while i < n:
-        ch = text[i]
-        if ch == _BACKTICK:
-            if not in_inline and text[i : i + 3] == _BACKTICK * 3:
-                in_fence = not in_fence
-                out.append(" ")
-                i += 3
-                continue
-            if not in_fence:
-                in_inline = not in_inline
-                out.append(" ")
-                i += 1
-                continue
-        if not in_fence and not in_inline:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _extract_user_text(user_message: Any) -> str:
-    """Extract plain text from a string or multimodal content-part list."""
-    if isinstance(user_message, str):
-        return user_message
-    if isinstance(user_message, list):
-        parts: list[str] = []
-        for item in user_message:
-            if isinstance(item, dict) and item.get("type") == "text":
-                val = item.get("text")
-                if isinstance(val, str) and val:
-                    parts.append(val)
-            elif isinstance(item, str) and item:
-                parts.append(item)
-        return "\n".join(parts)
-    return ""
-
-
-def _extract_alpha_words(text: str) -> list[str]:
-    words: list[str] = []
-    buf: list[str] = []
-    for ch in text:
-        if ch.isalpha():
-            buf.append(ch.lower())
-        elif buf:
-            words.append("".join(buf))
-            buf.clear()
-    if buf:
-        words.append("".join(buf))
-    return words
-
-
-def _detect_user_language(text: str) -> Optional[str]:
-    """Lightweight stdlib language detector for incoming user messages.
-
-    Returns a normalized ISO 639-1 code when confident, or ``None`` for short,
-    code-only, URL-only, numeric, or ambiguous messages.
-    """
-    if not text or not text.strip():
-        return None
-
-    cleaned = _strip_code_spans(text)
-    cleaned = _URL_RE.sub(" ", cleaned)
-    cleaned = _WIN_PATH_RE.sub(" ", cleaned)
-    cleaned = _POSIX_PATH_RE.sub(" ", cleaned)
-
-    kana_count = 0
-    hangul_count = 0
-    cjk_count = 0
-    arabic_count = 0
-    hebrew_count = 0
-    cyrillic_count = 0
-    latin_count = 0
-
-    for ch in cleaned:
-        cp = ord(ch)
-        if 0x3040 <= cp <= 0x30FF:
-            kana_count += 1
-        elif 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF:
-            hangul_count += 1
-        elif 0x4E00 <= cp <= 0x9FFF:
-            cjk_count += 1
-        elif 0x0600 <= cp <= 0x06FF:
-            arabic_count += 1
-        elif 0x0590 <= cp <= 0x05FF:
-            hebrew_count += 1
-        elif 0x0400 <= cp <= 0x04FF:
-            cyrillic_count += 1
-        elif ch.isalpha() and cp < 0x0250:
-            latin_count += 1
-
-    # CJK / East Asian scripts (no spaces needed)
-    if kana_count >= 2 and kana_count + cjk_count >= 3:
-        return "ja"
-    if hangul_count >= 2:
-        return "ko"
-    if cjk_count >= 2 and cjk_count >= latin_count:
-        return "zh"
-
-    if arabic_count >= 4 and arabic_count >= latin_count:
-        return "ar"
-    if hebrew_count >= 4 and hebrew_count >= latin_count:
-        return "he"
-
-    words = _extract_alpha_words(cleaned)
-
-    # Cyrillic: distinguish Ukrainian vs Russian
-    if cyrillic_count >= 4 and cyrillic_count >= latin_count:
-        low_chars = {ch.lower() for ch in cleaned}
-        uk_score = sum(2 for ch in low_chars if ch in _UK_CHARS)
-        ru_score = sum(2 for ch in low_chars if ch in _RU_CHARS)
-        uk_score += sum(1 for w in words if w in _UK_STOPWORDS)
-        ru_score += sum(1 for w in words if w in _RU_STOPWORDS)
-
-        if uk_score > ru_score and uk_score >= 2:
-            return "uk"
-        if ru_score > uk_score and ru_score >= 1:
-            return "ru"
-        if cyrillic_count >= 6:
-            return "ru"
-        return None
-
-    # Latin script: require enough text and clear stopword/diacritic advantage
-    latin_words = [w for w in words if all(ord(c) < 0x0250 for c in w)]
-    if len(latin_words) < 2 or latin_count < 10:
-        return None
-
-    low_text = cleaned.lower()
-    scores: dict[str, int] = {}
-    for lang, stopwords in _LATIN_STOPWORDS.items():
-        score = sum(1 for w in latin_words if w in stopwords)
-        diacritics = _LATIN_DIACRITICS.get(lang)
-        if diacritics and any(ch in diacritics for ch in low_text):
-            score += 1
-        scores[lang] = score
-
-    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-    best_lang, best_score = ranked[0]
-    runner_up = ranked[1][1] if len(ranked) > 1 else 0
-
-    if best_score < 2 or best_score <= runner_up:
-        return None
-    return best_lang
-
-
 class _PluginRuntime:
-    """Holds the active translation pipeline and per-session stream sequence counters."""
+    """Holds the active translation pipeline and per-session stream tracking."""
 
     def __init__(self, pipeline: ReasoningPipeline) -> None:
         self.pipeline = pipeline
         self._stream_lock = threading.Lock()
         self._stream_seq: dict[tuple[str, str], int] = {}
         self._active_stream_id: dict[tuple[str, str], str] = {}
+        self._active_streams: dict[tuple[str, str], set[str]] = {}
+        self._pending_reasoning: dict[tuple[str, str], set[str]] = {}
+        self._turn_streams: dict[tuple[str, str, str], list[str]] = {}
 
     def next_stream_id(self, home_key: str, session_id: str) -> str:
         session_key = (home_key, session_id)
@@ -459,13 +133,188 @@ class _PluginRuntime:
                 self._active_stream_id.pop(session_key, None)
             return stream_id
 
-    def clear_session_stream(self, home_key: str, session_id: str) -> None:
+    def pop_active_stream_id(self, home_key: str, session_id: str) -> Optional[str]:
         session_key = (home_key, session_id)
         with self._stream_lock:
+            return self._active_stream_id.pop(session_key, None)
+
+    def peek_active_stream_id(self, home_key: str, session_id: str) -> Optional[str]:
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            return self._active_stream_id.get(session_key)
+
+    def track_stream(
+        self,
+        home_key: str,
+        session_id: str,
+        stream_id: str,
+        *,
+        turn_id: Optional[str] = None,
+    ) -> None:
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            self._active_streams.setdefault(session_key, set()).add(stream_id)
+            if turn_id:
+                tkey = (home_key, session_id, turn_id)
+                lst = self._turn_streams.setdefault(tkey, [])
+                if stream_id not in lst:
+                    lst.append(stream_id)
+
+    def is_session_stream_active(self, home_key: str, session_id: str) -> bool:
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            return bool(self._active_streams.get(session_key))
+
+    def mark_pending_reasoning(
+        self,
+        home_key: str,
+        session_id: str,
+        stream_id: str,
+        *,
+        turn_id: Optional[str] = None,
+    ) -> None:
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            self._active_streams.setdefault(session_key, set()).add(stream_id)
+            self._pending_reasoning.setdefault(session_key, set()).add(stream_id)
+            if turn_id:
+                tkey = (home_key, session_id, turn_id)
+                lst = self._turn_streams.setdefault(tkey, [])
+                if stream_id not in lst:
+                    lst.append(stream_id)
+
+    def has_pending_reasoning(self, home_key: str, session_id: str) -> bool:
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            return bool(self._pending_reasoning.get(session_key))
+
+    def pop_pending_for_text(
+        self,
+        home_key: str,
+        session_id: str,
+        *,
+        explicit_stream_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        iteration: Any = None,
+    ) -> list[str]:
+        """Return and clear pending-reasoning stream IDs matching a text delta without allocating seq-N."""
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            pending = self._pending_reasoning.get(session_key)
+            if not pending:
+                return []
+
+            matched: list[str] = []
+            if explicit_stream_id:
+                if explicit_stream_id in pending:
+                    matched.append(explicit_stream_id)
+            elif turn_id:
+                if iteration is not None:
+                    exact = f"{turn_id}:{iteration}"
+                    if exact in pending:
+                        matched.append(exact)
+                    elif turn_id in pending:
+                        matched.append(turn_id)
+                else:
+                    prefix = f"{turn_id}:"
+                    for sid in list(pending):
+                        if sid == turn_id or sid.startswith(prefix):
+                            matched.append(sid)
+            else:
+                active_sid = self._active_stream_id.get(session_key)
+                if active_sid and active_sid in pending:
+                    matched.append(active_sid)
+                else:
+                    matched.extend(list(pending))
+
+            for sid in matched:
+                pending.discard(sid)
+            if not pending:
+                self._pending_reasoning.pop(session_key, None)
+            return matched
+
+    def resolve_and_clear_end_streams(
+        self,
+        home_key: str,
+        session_id: str,
+        *,
+        explicit_stream_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        iteration: Any = None,
+    ) -> list[str]:
+        """Resolve stream IDs to end on ``on_stream_end``, handling turn_id vs turn_id:iteration."""
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            active_set = self._active_streams.get(session_key)
+            pending_set = self._pending_reasoning.get(session_key)
+            to_end: list[str] = []
+
+            if explicit_stream_id:
+                to_end.append(explicit_stream_id)
+                for tkey, lst in list(self._turn_streams.items()):
+                    if tkey[0] == home_key and tkey[1] == session_id and explicit_stream_id in lst:
+                        lst.remove(explicit_stream_id)
+                        if not lst:
+                            self._turn_streams.pop(tkey, None)
+            elif turn_id:
+                tkey = (home_key, session_id, turn_id)
+                tracked = self._turn_streams.get(tkey)
+                if iteration is not None:
+                    exact = f"{turn_id}:{iteration}"
+                    to_end.append(exact)
+                    if tracked is not None:
+                        if exact in tracked:
+                            tracked.remove(exact)
+                        elif turn_id in tracked:
+                            # Stream was opened without iteration but closed with iteration.
+                            to_end.append(turn_id)
+                            tracked.remove(turn_id)
+                        if not tracked:
+                            self._turn_streams.pop(tkey, None)
+                else:
+                    if tracked:
+                        to_end.extend(tracked)
+                        self._turn_streams.pop(tkey, None)
+                    else:
+                        to_end.append(turn_id)
+            else:
+                active_sid = self._active_stream_id.pop(session_key, None)
+                if active_sid is not None:
+                    to_end.append(active_sid)
+
+            for sid in to_end:
+                if active_set is not None:
+                    active_set.discard(sid)
+                if pending_set is not None:
+                    pending_set.discard(sid)
+            if active_set is not None and not active_set:
+                self._active_streams.pop(session_key, None)
+            if pending_set is not None and not pending_set:
+                self._pending_reasoning.pop(session_key, None)
+
+            return to_end
+
+    def clear_session(self, home_key: str, session_id: str) -> None:
+        """Prune all stream sequence counters, active streams, and pending state for a session."""
+        session_key = (home_key, session_id)
+        with self._stream_lock:
+            self._stream_seq.pop(session_key, None)
             self._active_stream_id.pop(session_key, None)
+            self._active_streams.pop(session_key, None)
+            self._pending_reasoning.pop(session_key, None)
+            for tkey in [
+                k for k in self._turn_streams if k[0] == home_key and k[1] == session_id
+            ]:
+                self._turn_streams.pop(tkey, None)
 
 
 _RUNTIME_SLOT: SingletonSlot[_PluginRuntime] = SingletonSlot()
+
+
+def _extract_home_and_session(kwargs: dict[str, Any]) -> tuple[str, str]:
+    home_key = str(kwargs.get("hermes_home_key") or get_hermes_home_key() or "default")
+    session_id = str(kwargs.get("session_id") or "default")
+    return home_key, session_id
 
 
 def _extract_stream_coords(
@@ -475,8 +324,7 @@ def _extract_stream_coords(
     start_new: bool = False,
     end_stream: bool = False,
 ) -> StreamKey:
-    home_key = str(kwargs.get("hermes_home_key") or get_hermes_home_key() or "default")
-    session_id = str(kwargs.get("session_id") or "default")
+    home_key, session_id = _extract_home_and_session(kwargs)
     if kwargs.get("stream_id"):
         stream_id = str(kwargs["stream_id"])
     elif kwargs.get("turn_id"):
@@ -499,20 +347,52 @@ def _extract_stream_coords(
     return (home_key, session_id, stream_id)
 
 
-def _format_status(runtime: _PluginRuntime) -> str:
+def _format_status(
+    runtime: Optional[_PluginRuntime],
+    *,
+    active: bool = True,
+    inactive_reason: str = "",
+    stream_deltas_enabled: Optional[bool] = None,
+) -> str:
+    if not active or runtime is None:
+        lines = ["thinking-to: inactive"]
+        if inactive_reason:
+            lines.append(f"warning: {inactive_reason}")
+        return "\n".join(lines)
+
     s = runtime.pipeline.settings
     stats = runtime.pipeline.get_stats()
     state_label = "on" if s.enabled else "off"
     url_display = s.translator_url if s.translator_url else "<missing>"
+    lang_display = s.target_language if s.target_language else "<missing>"
+    circuit_open = bool(stats.get("circuit_open", False))
+
     lines = [
-        f"thinking-to: {state_label} | mode={s.mode} | target_language={s.target_language} "
+        f"thinking-to: {state_label} | target_language={lang_display} "
         f"| translator_model={s.translator_model} | translator_url={url_display}",
+        f"options: auto_detect_language={str(s.auto_detect_language).lower()} "
+        f"| max_concurrency={s.max_concurrency} "
+        f"| drain_on_stream_end_ms={s.drain_on_stream_end_ms}",
         f"stats: translated={stats['translated_chunks']} skipped={stats['skipped_chunks']} "
         f"fallback={stats['fallback_chunks']} errors={stats['error_count']} "
-        f"avg_latency_ms={stats['avg_latency_ms']} active_streams={stats['active_streams']}",
+        f"avg_latency_ms={stats['avg_latency_ms']} active_streams={stats['active_streams']} "
+        f"circuit_open={str(circuit_open).lower()}",
     ]
     if not s.is_configured:
         lines.append(f"warning: {s.missing_config_message()}")
+    api_key_warn = s.api_key_missing_warning()
+    if api_key_warn:
+        lines.append(f"warning: {api_key_warn}")
+    if circuit_open:
+        lines.append(
+            "warning: translator circuit breaker is open; requests will fail-open "
+            "to original text until cooldown expires."
+        )
+    if stream_deltas_enabled is False:
+        lines.append(
+            "warning: plugins.stream_reasoning_deltas is false; "
+            "run `hermes config set plugins.stream_reasoning_deltas true` and restart."
+        )
     return "\n".join(lines)
 
 
@@ -558,18 +438,59 @@ def _safe_set_config(ctx: Any, key: str, value: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register ``thinking-to`` hooks, tool, slash command, and unload lifecycle."""
+    """Register ``thinking-to`` hooks, tool, slash command, and unload lifecycle.
+
+    Always registers all manifest-declared hooks, tools, commands, and unload
+    callbacks so ``hermes plugins validate`` and ``hermes plugins doctor`` pass
+    with 0 warnings. Enforces the CLI ``show_reasoning: false`` gate dynamically
+    at runtime so toggling ``/reasoning off`` activates seamlessly without restart.
+    """
     settings = load_settings(ctx)
-    if not settings.is_configured:
-        logger.warning("%s", settings.missing_config_message())
+    cli_show_reasoning = resolve_cli_show_reasoning()
+    if cli_show_reasoning:
+        logger.warning("%s", format_show_reasoning_required_message())
+    else:
+        if not resolve_stream_reasoning_deltas():
+            logger.warning(
+                "thinking-to: plugins.stream_reasoning_deltas is false; "
+                "run `hermes config set plugins.stream_reasoning_deltas true` and restart."
+            )
+        if not settings.is_configured:
+            logger.warning("%s", settings.missing_config_message())
+        api_key_warn = settings.api_key_missing_warning()
+        if api_key_warn:
+            logger.warning("thinking-to: %s", api_key_warn)
+
+    warned_post_errors: set[str] = set()
+    warned_post_lock = threading.Lock()
+
+    def _post_to_session(text: str) -> None:
+        if not hasattr(ctx, "post_message"):
+            return
+        handle = ctx.post_message(text)
+        if not getattr(handle, "ok", False):
+            err = str(getattr(handle, "error", None) or "unknown")
+            with warned_post_lock:
+                first_seen = err not in warned_post_errors
+                if first_seen:
+                    warned_post_errors.add(err)
+            if first_seen:
+                logger.warning("thinking-to: ctx.post_message failed: %s", err)
 
     def _get_runtime() -> _PluginRuntime:
-        return _RUNTIME_SLOT.get(lambda: _PluginRuntime(ReasoningPipeline(settings)))
+        return _RUNTIME_SLOT.get(
+            lambda: _PluginRuntime(
+                ReasoningPipeline(load_settings(ctx), output_writer=_post_to_session)
+            )
+        )
 
-    runtime = _get_runtime()
-    runtime.pipeline.update_settings(settings)
+    if not cli_show_reasoning:
+        runtime = _get_runtime()
+        runtime.pipeline.update_settings(settings)
 
     def on_stream_start(**kwargs: Any) -> None:
+        if resolve_cli_show_reasoning():
+            return
         rt = _get_runtime()
         cfg = rt.pipeline.settings
         if not cfg.enabled or not cfg.is_configured:
@@ -577,19 +498,61 @@ def register(ctx: Any) -> None:
         home_key, session_id, stream_id = _extract_stream_coords(
             kwargs, rt, start_new=True
         )
+        turn_id = str(kwargs["turn_id"]) if kwargs.get("turn_id") else None
+        rt.track_stream(home_key, session_id, stream_id, turn_id=turn_id)
         rt.pipeline.start_stream(session_id, stream_id, hermes_home_key=home_key)
 
     def on_stream_delta(**kwargs: Any) -> None:
-        if kwargs.get("kind") != "reasoning":
+        kind = kwargs.get("kind")
+        if kind == "text":
+            rt = _RUNTIME_SLOT.peek()
+            if rt is None:
+                return
+            home_key, session_id = _extract_home_and_session(kwargs)
+            if not rt.has_pending_reasoning(home_key, session_id):
+                return
+            cfg = rt.pipeline.settings
+            if not cfg.enabled or not cfg.is_configured:
+                return
+            explicit_sid = str(kwargs["stream_id"]) if kwargs.get("stream_id") else None
+            turn_id = str(kwargs["turn_id"]) if kwargs.get("turn_id") else None
+            iteration = kwargs.get("iteration")
+            pending_sids = rt.pop_pending_for_text(
+                home_key,
+                session_id,
+                explicit_stream_id=explicit_sid,
+                turn_id=turn_id,
+                iteration=iteration,
+            )
+            for sid in pending_sids:
+                rt.pipeline.flush_stream_buffer(
+                    session_id,
+                    sid,
+                    hermes_home_key=home_key,
+                )
+            return
+
+        if kind != "reasoning":
             return
         delta = kwargs.get("delta")
         if not isinstance(delta, str) or not delta:
             return
+
+        home_key, session_id = _extract_home_and_session(kwargs)
+        existing_rt = _RUNTIME_SLOT.peek()
+        if existing_rt is None or not existing_rt.is_session_stream_active(
+            home_key, session_id
+        ):
+            if resolve_cli_show_reasoning():
+                return
+
         rt = _get_runtime()
         cfg = rt.pipeline.settings
         if not cfg.enabled or not cfg.is_configured:
             return
         home_key, session_id, stream_id = _extract_stream_coords(kwargs, rt)
+        turn_id = str(kwargs["turn_id"]) if kwargs.get("turn_id") else None
+        rt.mark_pending_reasoning(home_key, session_id, stream_id, turn_id=turn_id)
         rt.pipeline.push_delta(
             delta,
             session_id=session_id,
@@ -598,38 +561,87 @@ def register(ctx: Any) -> None:
         )
 
     def on_stream_end(**kwargs: Any) -> None:
-        rt = _get_runtime()
+        rt = _RUNTIME_SLOT.peek()
+        if rt is None:
+            return
         cfg = rt.pipeline.settings
+        home_key, session_id = _extract_home_and_session(kwargs)
+        explicit_sid = str(kwargs["stream_id"]) if kwargs.get("stream_id") else None
+        turn_id = str(kwargs["turn_id"]) if kwargs.get("turn_id") else None
+        iteration = kwargs.get("iteration")
+        stream_ids = rt.resolve_and_clear_end_streams(
+            home_key,
+            session_id,
+            explicit_stream_id=explicit_sid,
+            turn_id=turn_id,
+            iteration=iteration,
+        )
         if not cfg.enabled or not cfg.is_configured:
             return
-        home_key, session_id, stream_id = _extract_stream_coords(
-            kwargs, rt, end_stream=True
-        )
-        rt.pipeline.end_stream(session_id, stream_id, hermes_home_key=home_key, wait=False)
+
+        drain_ms = cfg.drain_on_stream_end_ms
+        for sid in stream_ids:
+            if drain_ms > 0:
+                rt.pipeline.end_stream(
+                    session_id,
+                    sid,
+                    hermes_home_key=home_key,
+                    wait=True,
+                    timeout_s=drain_ms / 1000.0,
+                )
+            else:
+                rt.pipeline.end_stream(
+                    session_id,
+                    sid,
+                    hermes_home_key=home_key,
+                    wait=False,
+                )
 
     def on_session_end(**kwargs: Any) -> None:
-        rt = _get_runtime()
-        home_key = str(kwargs.get("hermes_home_key") or get_hermes_home_key() or "default")
-        session_id = str(kwargs.get("session_id") or "default")
-        rt.clear_session_stream(home_key, session_id)
+        rt = _RUNTIME_SLOT.peek()
+        if rt is None:
+            return
+        home_key, session_id = _extract_home_and_session(kwargs)
+        rt.clear_session(home_key, session_id)
         rt.pipeline.end_session(session_id, hermes_home_key=home_key, wait=False)
 
     def on_pre_llm_call(**kwargs: Any) -> None:
+        if resolve_cli_show_reasoning():
+            return None
         rt = _get_runtime()
         cfg = rt.pipeline.settings
-        if not cfg.enabled:
+        if not cfg.enabled or not cfg.is_configured or not cfg.auto_detect_language:
             return None
-        user_text = _extract_user_text(kwargs.get("user_message"))
+        user_text = extract_user_text(kwargs.get("user_message"))
         if not user_text:
             return None
-        detected = _detect_user_language(user_text)
-        if detected is not None and _primary_lang(detected) != _primary_lang(cfg.target_language):
-            rt.pipeline.update_settings(target_language=detected)
+        detected = detect_user_language(user_text)
+        if detected is None:
+            return None
+        home_key, session_id = _extract_home_and_session(kwargs)
+        current_lang = (
+            rt.pipeline.get_session_language(session_id, hermes_home_key=home_key)
+            or cfg.target_language
+        )
+        if primary_lang(detected) != primary_lang(current_lang):
+            if primary_lang(detected) == primary_lang(cfg.target_language):
+                rt.pipeline.clear_session_language(session_id, hermes_home_key=home_key)
+            else:
+                rt.pipeline.set_session_language(
+                    session_id,
+                    detected,
+                    hermes_home_key=home_key,
+                )
         return None
 
     def set_thinking_language_tool(args: dict[str, Any], **_kwargs: Any) -> str:
+        if resolve_cli_show_reasoning():
+            return json.dumps(
+                {"ok": False, "error": format_show_reasoning_required_message()},
+                ensure_ascii=False,
+            )
         raw_lang = args.get("language") if isinstance(args, dict) else None
-        code, err = _normalize_language_input(raw_lang)
+        code, err = normalize_language_input(raw_lang)
         if err is not None or code is None:
             return json.dumps(
                 {"ok": False, "error": err or "Invalid language."},
@@ -637,6 +649,7 @@ def register(ctx: Any) -> None:
             )
         rt = _get_runtime()
         rt.pipeline.update_settings(target_language=code)
+        rt.pipeline.clear_session_language()
         _safe_set_config(ctx, "target_language", code)
         return json.dumps(
             {
@@ -648,10 +661,20 @@ def register(ctx: Any) -> None:
         )
 
     def handle_command(raw_args: str = "", **_kwargs: Any) -> str:
-        rt = _get_runtime()
         tokens = (raw_args or "").strip().split()
+        if resolve_cli_show_reasoning():
+            reason = format_show_reasoning_required_message()
+            if not tokens or tokens[0].lower() == "status":
+                return _format_status(None, active=False, inactive_reason=reason)
+            return reason
+
+        rt = _get_runtime()
         if not tokens or tokens[0].lower() == "status":
-            return _format_status(rt)
+            return _format_status(
+                rt,
+                active=True,
+                stream_deltas_enabled=resolve_stream_reasoning_deltas(),
+            )
 
         sub = tokens[0].lower()
         if sub == "last":
@@ -681,7 +704,7 @@ def register(ctx: Any) -> None:
             s = rt.pipeline.settings
             msg = (
                 f"thinking-to: {'enabled' if enabled else 'disabled'} "
-                f"(target_language={s.target_language}, mode={s.mode})."
+                f"(target_language={s.target_language or '<missing>'})."
             )
             if enabled and not s.is_configured:
                 msg += f"\nwarning: {s.missing_config_message()}"
@@ -690,10 +713,11 @@ def register(ctx: Any) -> None:
         if sub == "lang":
             if len(tokens) < 2 or not tokens[1].strip():
                 return "Usage: /thinking-to lang <code>"
-            code, err = _normalize_language_input(tokens[1])
+            code, err = normalize_language_input(tokens[1])
             if err is not None or code is None:
                 return f"thinking-to: invalid language - {err}"
             rt.pipeline.update_settings(target_language=code)
+            rt.pipeline.clear_session_language()
             _safe_set_config(ctx, "target_language", code)
             return f"thinking-to: target_language set to '{code}'."
 

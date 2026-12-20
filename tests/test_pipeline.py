@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import inspect
 import sqlite3
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from thinking_to.pipeline import ReasoningPipeline
 from thinking_to.settings import PluginSettings
@@ -35,16 +37,52 @@ class _FakeClock:
 
 
 class _StubTranslator:
-    def __init__(self, handler) -> None:
+    """Minimal stub accepting only ``(text, *, target_language=...)``."""
+
+    def __init__(self, handler, *, circuit_open: bool = False) -> None:
         self._handler = handler
         self.calls: list[tuple[str, str]] = []
         self.closed = False
+        self.circuit_open = circuit_open
         self._lock = threading.Lock()
 
     def translate(self, text: str, *, target_language: str = "ru") -> TranslationResult:
         with self._lock:
             self.calls.append((text, target_language))
         return self._handler(text, target_language)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _RichStubTranslator:
+    """Stub accepting full ``(text, *, target_language, context, in_code_fence)`` signature."""
+
+    def __init__(self, handler, *, circuit_open: bool = False) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, object]] = []
+        self.closed = False
+        self.circuit_open = circuit_open
+        self._lock = threading.Lock()
+
+    def translate(
+        self,
+        text: str,
+        *,
+        target_language: str = "ru",
+        context: str | None = None,
+        in_code_fence: bool = False,
+    ) -> TranslationResult:
+        with self._lock:
+            self.calls.append(
+                {
+                    "text": text,
+                    "target_language": target_language,
+                    "context": context,
+                    "in_code_fence": in_code_fence,
+                }
+            )
+        return self._handler(text, target_language, context, in_code_fence)
 
     def close(self) -> None:
         self.closed = True
@@ -64,7 +102,6 @@ def _make_settings(**overrides) -> PluginSettings:
     defaults = dict(
         enabled=True,
         target_language="ru",
-        mode="observer",
         translator_url="http://127.0.0.1:9999/v1",
         translator_model="openai/gpt-oss-120b",
         buffer_min_chars=30,
@@ -74,13 +111,19 @@ def _make_settings(**overrides) -> PluginSettings:
         preserve_original_on_error=True,
         keep_history_count=50,
         write_live_log=False,
+        max_concurrency=1,
     )
     defaults.update(overrides)
     return PluginSettings(**defaults)
 
 
 class TestReasoningPipelineObserver(unittest.TestCase):
-    def test_transform_delta_removed(self) -> None:
+    def test_transform_delta_and_dead_llm_client_removed(self) -> None:
+        sig = inspect.signature(ReasoningPipeline.__init__)
+        self.assertNotIn("llm_client", sig.parameters)
+        update_sig = inspect.signature(ReasoningPipeline.update_settings)
+        self.assertNotIn("llm_client", update_sig.parameters)
+
         with tempfile.TemporaryDirectory() as tmp:
             store = _make_store(tmp)
             pipeline = ReasoningPipeline(
@@ -89,6 +132,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                     lambda text, lang: TranslationResult(text=text, original_text=text)
                 ),
                 store=store,
+                output_writer=lambda _s: None,
             )
             try:
                 self.assertFalse(hasattr(pipeline, "transform_delta"))
@@ -120,10 +164,16 @@ class TestReasoningPipelineObserver(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = _make_store(tmp, write_live_log=True)
             pipeline = ReasoningPipeline(
-                _make_settings(write_live_log=True, buffer_min_chars=30, buffer_max_chars=90),
+                _make_settings(
+                    write_live_log=True,
+                    buffer_min_chars=30,
+                    buffer_max_chars=90,
+                    max_concurrency=2,
+                ),
                 translator=_StubTranslator(handle),
                 store=store,
                 on_chunk_delivered=lambda _key, res: delivered.append(res.text),
+                output_writer=lambda _s: None,
             )
             try:
                 pipeline.start_stream("sess-fifo", "s1", hermes_home_key="home-1")
@@ -155,6 +205,82 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 self.assertLess(log_text.index("[RU-1]"), log_text.index("[RU-2]"))
                 self.assertIn("home=home-1", log_text)
             finally:
+                pipeline.shutdown()
+
+    def test_bounded_concurrent_translation_runs_in_parallel_and_delivers_fifo(self) -> None:
+        in_flight_now = 0
+        max_parallel = 0
+        peak_reached = threading.Event()
+        lock = threading.Lock()
+        delivered_order: list[str] = []
+        screen_out: list[str] = []
+        seen_ctx_values: list[str] = []
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            nonlocal in_flight_now, max_parallel
+            seen_ctx_values.append(_PROFILE_VAR.get())
+            with lock:
+                in_flight_now += 1
+                if in_flight_now > max_parallel:
+                    max_parallel = in_flight_now
+                if in_flight_now >= 2:
+                    peak_reached.set()
+            try:
+                if "Chunk-1" in text:
+                    # Wait until Chunk-2 has started in parallel, then finish AFTER Chunk-2
+                    peak_reached.wait(timeout=1.5)
+                    time.sleep(0.06)
+                elif "Chunk-2" in text:
+                    peak_reached.wait(timeout=1.5)
+                    time.sleep(0.01)
+                else:
+                    time.sleep(0.01)
+            finally:
+                with lock:
+                    in_flight_now -= 1
+            tag = text.split(" ", 1)[0]
+            return TranslationResult(
+                text=f"[RU:{tag}] {text}",
+                original_text=text,
+                latency_ms=10.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp, write_live_log=True)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    buffer_min_chars=20,
+                    buffer_max_chars=80,
+                    max_concurrency=2,
+                    write_live_log=True,
+                ),
+                translator=_StubTranslator(handle),
+                store=store,
+                on_chunk_delivered=lambda _key, res: delivered_order.append(res.text),
+                output_writer=screen_out.append,
+            )
+            token = _PROFILE_VAR.set("ctx-concurrent")
+            try:
+                pipeline.start_stream("s-conc", "st1")
+                pipeline.push_delta("Chunk-1 first slow sentence here. ", session_id="s-conc", stream_id="st1")
+                pipeline.push_delta("Chunk-2 second fast sentence here. ", session_id="s-conc", stream_id="st1")
+                pipeline.push_delta("Chunk-3 third trailing sentence. ", session_id="s-conc", stream_id="st1")
+                self.assertTrue(pipeline.end_stream("s-conc", "st1", wait=True, timeout_s=3.0))
+
+                self.assertEqual(max_parallel, 2)
+                self.assertEqual(len(delivered_order), 3)
+                self.assertTrue(delivered_order[0].startswith("[RU:Chunk-1]"))
+                self.assertTrue(delivered_order[1].startswith("[RU:Chunk-2]"))
+                self.assertTrue(delivered_order[2].startswith("[RU:Chunk-3]"))
+                self.assertEqual(seen_ctx_values, ["ctx-concurrent"] * 3)
+
+                # Single [thinking] header emitted once at start of stream
+                self.assertEqual("".join(screen_out).count("[thinking]"), 1)
+                rows = store.get_last(10, session_id="s-conc")
+                self.assertEqual([r.translated_text for r in reversed(rows)], delivered_order)
+            finally:
+                _PROFILE_VAR.reset(token)
                 pipeline.shutdown()
 
     def test_parallel_sessions_a_b_a_and_home_key_isolation(self) -> None:
@@ -227,7 +353,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
             finally:
                 pipeline.shutdown()
 
-    def test_skips_only_blank_and_english_target(self) -> None:
+    def test_skips_blank_without_emitting_or_recording_and_skips_english(self) -> None:
         translator = _StubTranslator(
             lambda text, lang: TranslationResult(
                 text=f"[{lang}] {text}",
@@ -236,15 +362,24 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 target_language=lang,
             )
         )
+        screen_out: list[str] = []
+        callbacks: list[TranslationResult] = []
         with tempfile.TemporaryDirectory() as tmp:
-            store = _make_store(tmp)
+            store = _make_store(tmp, write_live_log=True)
             pipeline = ReasoningPipeline(
-                _make_settings(target_language="ru", buffer_min_chars=25, buffer_max_chars=200),
+                _make_settings(
+                    target_language="ru",
+                    buffer_min_chars=25,
+                    buffer_max_chars=200,
+                    write_live_log=True,
+                ),
                 translator=translator,
                 store=store,
+                output_writer=screen_out.append,
+                on_chunk_delivered=lambda _k, res: callbacks.append(res),
             )
             try:
-                # Non-English target: even Cyrillic text is sent to translator (no lang_detect)
+                # Non-English target: even Cyrillic text is sent to translator
                 russian_text = "Давайте проверим файл `chunker.py` и убедимся в работе. "
                 pipeline.push_delta(russian_text, session_id="s-ru", stream_id="1")
                 pipeline.end_stream("s-ru", "1", wait=True)
@@ -253,15 +388,21 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 self.assertEqual(len(ru_rows), 1)
                 self.assertFalse(ru_rows[0].skipped)
 
-                # Blank text is skipped with zero LLM call
+                # Whitespace-only chunk: skipped with zero LLM call, NOT emitted/recorded,
+                # but increments skipped_chunks and fires on_chunk_delivered.
+                screen_count_before = len(screen_out)
+                log_path = Path(tmp) / "live.log"
+                log_before = log_path.read_text(encoding="utf-8")
                 pipeline.push_delta("   \n\t  ", session_id="s-blank", stream_id="1")
                 pipeline.end_stream("s-blank", "1", wait=True)
                 self.assertEqual(len(translator.calls), 1)
-                blank_rows = store.get_last(5, session_id="s-blank")
-                self.assertEqual(len(blank_rows), 1)
-                self.assertTrue(blank_rows[0].skipped)
+                self.assertEqual(len(screen_out), screen_count_before)
+                self.assertEqual(store.get_last(5, session_id="s-blank"), [])
+                self.assertEqual(log_path.read_text(encoding="utf-8"), log_before)
+                self.assertTrue(callbacks[-1].skipped)
 
                 # English target ("en" or "en-US") skips translation with zero LLM call
+                # and still emits/records
                 pipeline.update_settings(target_language="en-US")
                 en_text = "Let's check the implementation details carefully."
                 pipeline.push_delta(en_text, session_id="s-en", stream_id="1")
@@ -277,6 +418,139 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 stats = pipeline.get_stats()
                 self.assertEqual(stats["translated_chunks"], 1)
                 self.assertEqual(stats["skipped_chunks"], 2)
+            finally:
+                pipeline.shutdown()
+
+    def test_pure_code_slice_skips_llm_and_passes_context_and_fence_meta(self) -> None:
+        rich = _RichStubTranslator(
+            lambda text, lang, _ctx, _fence: TranslationResult(
+                text=f"[{lang}] {text}",
+                original_text=text,
+                latency_ms=4.0,
+                target_language=lang,
+            )
+        )
+        screen_out: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp, write_live_log=True)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    target_language="ru",
+                    buffer_min_chars=30,
+                    buffer_max_chars=120,
+                    write_live_log=True,
+                ),
+                translator=rich,
+                store=store,
+                output_writer=screen_out.append,
+            )
+            try:
+                fence = chr(96) * 3
+                # 1. Pure fenced code block -> skipped by LLM, still emitted & recorded
+                pure_code = f"{fence}python\ndef add(a, b):\n    return a + b\n{fence}\n"
+                pipeline.start_stream("s-code", "st1")
+                pipeline.push_delta(pure_code, session_id="s-code", stream_id="st1")
+                pipeline.end_stream("s-code", "st1", wait=True)
+
+                self.assertEqual(len(rich.calls), 0)
+                self.assertEqual(pipeline.get_stats()["skipped_chunks"], 1)
+                code_rows = store.get_last(5, session_id="s-code")
+                self.assertEqual(len(code_rows), 1)
+                self.assertTrue(code_rows[0].skipped)
+                self.assertIn("def add(a, b):", code_rows[0].translated_text)
+                self.assertIn("def add(a, b):", "".join(screen_out))
+
+                # 2. Multi-chunk stream: prose chunk 1 -> prose chunk 2 receives source context
+                pipeline.start_stream("s-ctx", "st2")
+                pipeline.push_delta(
+                    "First prose sentence explains the database migration plan. ",
+                    session_id="s-ctx",
+                    stream_id="st2",
+                )
+                pipeline.push_delta(
+                    "Second prose sentence verifies the index creation step. ",
+                    session_id="s-ctx",
+                    stream_id="st2",
+                )
+                pipeline.end_stream("s-ctx", "st2", wait=True)
+
+                self.assertEqual(len(rich.calls), 2)
+                self.assertIsNone(rich.calls[0]["context"])
+                self.assertFalse(rich.calls[0]["in_code_fence"])
+                self.assertIsNotNone(rich.calls[1]["context"])
+                self.assertIn("database migration plan", str(rich.calls[1]["context"]))
+                self.assertLessEqual(len(str(rich.calls[1]["context"])), 160)
+
+                # 3. Chunk starting inside an open code fence passes in_code_fence=True
+                rich.calls.clear()
+                pipeline.start_stream("s-fence", "st3")
+                pipeline.push_delta(
+                    f"Intro text before fence.\n{fence}python\nline_one = 1\n",
+                    session_id="s-fence",
+                    stream_id="st3",
+                )
+                # Force flush while still inside open fence, then send closing fence + prose
+                pipeline.flush_stream_buffer("s-fence", "st3")
+                pipeline.push_delta(
+                    f"line_two = 2\n{fence}\nClosing prose after the block.",
+                    session_id="s-fence",
+                    stream_id="st3",
+                )
+                pipeline.end_stream("s-fence", "st3", wait=True)
+
+                self.assertEqual(len(rich.calls), 2)
+                self.assertFalse(rich.calls[0]["in_code_fence"])
+                self.assertTrue(rich.calls[1]["in_code_fence"])
+            finally:
+                pipeline.shutdown()
+
+    def test_per_session_language_isolation_and_end_session_cleanup(self) -> None:
+        seen: list[tuple[str, str]] = []
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            seen.append((text.strip(), lang))
+            return TranslationResult(
+                text=f"[{lang}] {text}",
+                original_text=text,
+                latency_ms=2.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(target_language="ru", buffer_min_chars=15, buffer_max_chars=200),
+                translator=_StubTranslator(handle),
+                store=store,
+            )
+            try:
+                pipeline.start_stream("sess-A", "t1")
+                pipeline.push_delta("Alpha start ", session_id="sess-A", stream_id="t1")
+
+                # Session B switches to German — must NOT affect Session A's active stream
+                pipeline.set_session_language("sess-B", "de")
+                self.assertEqual(pipeline.get_session_language("sess-B"), "de")
+                self.assertIsNone(pipeline.get_session_language("sess-A"))
+
+                pipeline.push_delta("and alpha finish.", session_id="sess-A", stream_id="t1")
+                pipeline.end_stream("sess-A", "t1", wait=True)
+
+                pipeline.push_delta("Beta thought in German.", session_id="sess-B", stream_id="t1")
+                pipeline.end_stream("sess-B", "t1", wait=True)
+
+                self.assertIn(("Alpha start and alpha finish.", "ru"), seen)
+                self.assertIn(("Beta thought in German.", "de"), seen)
+
+                # end_session clears Session B's language override
+                pipeline.end_session("sess-B", wait=True)
+                self.assertIsNone(pipeline.get_session_language("sess-B"))
+
+                # Global clear_session_language clears all remaining overrides
+                pipeline.set_session_language("sess-A", "uk")
+                pipeline.set_session_language("sess-C", "fr")
+                pipeline.clear_session_language()
+                self.assertIsNone(pipeline.get_session_language("sess-A"))
+                self.assertIsNone(pipeline.get_session_language("sess-C"))
             finally:
                 pipeline.shutdown()
 
@@ -324,8 +598,9 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 release.set()
                 pipeline.shutdown(wait=True, timeout_s=2.0)
 
-    def test_start_stream_collision_flushes_previous_tail(self) -> None:
+    def test_start_stream_collision_flushes_previous_tail_with_isolated_headers(self) -> None:
         delivered: list[str] = []
+        screen_out: list[str] = []
 
         def handle(text: str, lang: str) -> TranslationResult:
             return TranslationResult(text="RU:" + text, original_text=text, target_language=lang)
@@ -337,26 +612,29 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 translator=_StubTranslator(handle),
                 store=store,
                 on_chunk_delivered=lambda _key, res: delivered.append(res.text),
+                output_writer=screen_out.append,
             )
             try:
                 pipeline.start_stream("s-coll", "default")
                 pipeline.push_delta("tail one", session_id="s-coll", stream_id="default")
-                # Collide on same key -> must flush "tail one" instead of dropping it
+                # Collide on same key -> must flush "tail one" instead of dropping it,
+                # and each _StreamState tracks its own header_emitted without racing.
                 pipeline.start_stream("s-coll", "default")
                 pipeline.push_delta("tail two", session_id="s-coll", stream_id="default")
                 pipeline.end_stream("s-coll", "default", wait=True)
 
-                # Wait briefly for the flushed collision worker if still finishing
                 deadline = time.monotonic() + 1.0
                 while len(delivered) < 2 and time.monotonic() < deadline:
                     time.sleep(0.01)
 
                 self.assertEqual(set(delivered), {"RU:tail one", "RU:tail two"})
+                self.assertEqual("".join(screen_out).count("[thinking]"), 2)
             finally:
                 pipeline.shutdown()
 
-    def test_worker_self_terminates_after_idle_flush_and_restarts_cleanly(self) -> None:
+    def test_worker_self_terminates_after_idle_flush_and_preserves_header(self) -> None:
         delivered: list[str] = []
+        screen_out: list[str] = []
         done1 = threading.Event()
         done2 = threading.Event()
         spawned_threads: list[threading.Thread] = []
@@ -386,6 +664,7 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 _make_settings(buffer_min_chars=120, buffer_max_chars=450, flush_idle_ms=40),
                 translator=_StubTranslator(handle),
                 store=store,
+                output_writer=screen_out.append,
                 thread_spawner=tracking_spawner,
             )
             try:
@@ -396,11 +675,10 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 )
                 self.assertTrue(done1.wait(timeout=1.5))
                 self.assertEqual(len(spawned_threads), 1)
-                # Worker must exit cleanly after idle flush drains queue
                 spawned_threads[0].join(timeout=1.0)
                 self.assertFalse(spawned_threads[0].is_alive())
 
-                # Future delta on the same stream restarts a worker cleanly
+                # Future delta on the same stream restarts a worker cleanly WITHOUT repeating [thinking]
                 pipeline.push_delta(
                     "Second short fragment later",
                     session_id="s-auto-idle",
@@ -418,6 +696,54 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                         "Second short fragment later",
                     ],
                 )
+                self.assertEqual("".join(screen_out).count("[thinking]"), 1)
+            finally:
+                pipeline.shutdown()
+
+    def test_full_screen_output_no_truncation_and_skipped_printed(self) -> None:
+        out: list[str] = []
+        long_multiline = "\n".join(
+            f"Строка рассуждения #{i} — полный текст без обрезки." for i in range(1, 22)
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(target_language="ru", buffer_min_chars=50, buffer_max_chars=2000),
+                translator=_StubTranslator(
+                    lambda text, lang: TranslationResult(
+                        text=long_multiline,
+                        original_text=text,
+                        target_language=lang,
+                    )
+                ),
+                store=store,
+                output_writer=out.append,
+            )
+            try:
+                pipeline.push_delta(
+                    "Long reasoning block to translate completely.",
+                    session_id="s-full",
+                    stream_id="1",
+                )
+                pipeline.end_stream("s-full", "1", wait=True)
+
+                rendered = "".join(out)
+                self.assertIn("[thinking]", rendered)
+                for i in range(1, 22):
+                    self.assertIn(f"Строка рассуждения #{i}", rendered)
+
+                # English target skips LLM call but still prints reasoning to CLI screen
+                out.clear()
+                pipeline.update_settings(target_language="en")
+                pipeline.push_delta(
+                    "Direct English reasoning line.",
+                    session_id="s-en-out",
+                    stream_id="2",
+                )
+                pipeline.end_stream("s-en-out", "2", wait=True)
+                self.assertIn("[thinking]", "".join(out))
+                self.assertIn("Direct English reasoning line.", "".join(out))
             finally:
                 pipeline.shutdown()
 
@@ -445,13 +771,18 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 _make_settings(buffer_min_chars=30, buffer_max_chars=200),
                 translator=_StubTranslator(flaky),
                 store=store,
+                output_writer=lambda _s: None,
             )
             try:
                 p1 = "First English sentence that fails with exception. "
                 p2 = "Second English sentence returning fallback result. "
-                pipeline.push_delta(p1, session_id="s-err", stream_id="1")
-                pipeline.push_delta(p2, session_id="s-err", stream_id="1")
-                pipeline.end_stream("s-err", "1", wait=True)
+                with self.assertLogs("thinking_to", level="WARNING") as logs:
+                    pipeline.push_delta(p1, session_id="s-err", stream_id="1")
+                    pipeline.push_delta(p2, session_id="s-err", stream_id="1")
+                    pipeline.end_stream("s-err", "1", wait=True)
+
+                self.assertTrue(any("network down" in line for line in logs.output))
+                self.assertTrue(any("HTTP 503" in line for line in logs.output))
 
                 stats = pipeline.get_stats()
                 self.assertEqual(stats["fallback_chunks"], 2)
@@ -464,7 +795,67 @@ class TestReasoningPipelineObserver(unittest.TestCase):
             finally:
                 pipeline.shutdown()
 
-    def test_idle_flush_and_ttl_eviction(self) -> None:
+    def test_preserve_original_false_and_store_errors_log_warnings(self) -> None:
+        calls = 0
+        delivered: list[str] = []
+
+        def flaky(text: str, lang: str) -> TranslationResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("hard boom")
+            return TranslationResult(
+                text=f"RU:{text}",
+                original_text=text,
+                latency_ms=3.0,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp, write_live_log=True)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    buffer_min_chars=25,
+                    buffer_max_chars=200,
+                    preserve_original_on_error=False,
+                    write_live_log=True,
+                ),
+                translator=_StubTranslator(flaky),
+                store=store,
+                on_chunk_delivered=lambda _k, res: delivered.append(res.text),
+            )
+            try:
+                with (
+                    mock.patch.object(
+                        store, "record_thought", side_effect=OSError("disk full db")
+                    ),
+                    mock.patch.object(
+                        store, "append_live_log", side_effect=OSError("disk full log")
+                    ),
+                    self.assertLogs("thinking_to", level="WARNING") as logs,
+                ):
+                    pipeline.push_delta(
+                        "First chunk raises with preserve_original=False. ",
+                        session_id="s-warn",
+                        stream_id="1",
+                    )
+                    pipeline.push_delta(
+                        "Second chunk succeeds but store writes fail. ",
+                        session_id="s-warn",
+                        stream_id="1",
+                    )
+                    pipeline.end_stream("s-warn", "1", wait=True)
+
+                joined = "\n".join(logs.output)
+                self.assertIn("hard boom", joined)
+                self.assertIn("disk full db", joined)
+                self.assertIn("disk full log", joined)
+                self.assertEqual(len(delivered), 1)
+                self.assertTrue(delivered[0].startswith("RU:Second chunk"))
+            finally:
+                pipeline.shutdown()
+
+    def test_idle_flush_ttl_eviction_and_throttle(self) -> None:
         clock = _FakeClock(initial_ms=1000.0)
         worker_gate = threading.Event()
         delivered = threading.Event()
@@ -498,11 +889,23 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 thread_spawner=gated_spawner,
             )
             try:
-                pipeline.push_delta(
-                    "Partial reasoning text without punctuation",
-                    session_id="s-idle",
-                    stream_id="1",
-                )
+                with mock.patch.object(
+                    pipeline, "evict_expired", wraps=pipeline.evict_expired
+                ) as spy_evict:
+                    pipeline.push_delta(
+                        "Partial reasoning text without punctuation",
+                        session_id="s-idle",
+                        stream_id="1",
+                    )
+                    # Second delta within 30s throttle window must NOT call evict_expired again
+                    clock.advance(100.0)
+                    pipeline.push_delta(
+                        " more",
+                        session_id="s-idle",
+                        stream_id="1",
+                    )
+                    self.assertEqual(spy_evict.call_count, 1)
+
                 self.assertEqual(pipeline.flush_idle_streams(now_ms=1300.0), 0)
                 clock.advance(600.0)
                 self.assertEqual(pipeline.flush_idle_streams(), 1)
@@ -514,6 +917,68 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 evicted = pipeline.evict_expired()
                 self.assertEqual(evicted, 1)
                 self.assertEqual(pipeline.get_stats()["active_streams"], 0)
+            finally:
+                worker_gate.set()
+                pipeline.shutdown()
+
+    def test_flush_idle_ms_zero_disables_flush_idle_streams(self) -> None:
+        clock = _FakeClock(initial_ms=1000.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(buffer_min_chars=120, buffer_max_chars=450, flush_idle_ms=0),
+                translator=_StubTranslator(
+                    lambda text, lang: TranslationResult(text=text, original_text=text)
+                ),
+                store=store,
+                clock_ms=clock,
+            )
+            try:
+                pipeline.push_delta("short buffer", session_id="s-zero", stream_id="1")
+                clock.advance(60_000.0)
+                self.assertEqual(pipeline.flush_idle_streams(), 0)
+            finally:
+                pipeline.shutdown()
+
+    def test_sub_threshold_deltas_do_not_wake_running_worker(self) -> None:
+        worker_gate = threading.Event()
+
+        def gated_spawner(target, *, name: str, daemon: bool = True) -> threading.Thread:
+            def runner() -> None:
+                worker_gate.wait(timeout=2.0)
+                target()
+
+            t = threading.Thread(target=runner, name=name, daemon=daemon)
+            t.start()
+            return t
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(buffer_min_chars=100, buffer_max_chars=300, flush_idle_ms=500),
+                translator=_StubTranslator(
+                    lambda text, lang: TranslationResult(text=text, original_text=text)
+                ),
+                store=store,
+                thread_spawner=gated_spawner,
+            )
+            try:
+                pipeline.start_stream("s-wake", "1")
+                state = pipeline._streams[("default", "s-wake", "1")]
+                notify_calls = 0
+                orig_notify = state.cond.notify_all
+
+                def counting_notify() -> None:
+                    nonlocal notify_calls
+                    notify_calls += 1
+                    orig_notify()
+
+                state.cond.notify_all = counting_notify  # type: ignore[method-assign]
+                pipeline.push_delta("tok1 ", session_id="s-wake", stream_id="1")
+                self.assertEqual(notify_calls, 1)  # worker just started
+                pipeline.push_delta("tok2 ", session_id="s-wake", stream_id="1")
+                pipeline.push_delta("tok3 ", session_id="s-wake", stream_id="1")
+                self.assertEqual(notify_calls, 1)  # no spurious wakes on sub-threshold tokens
             finally:
                 worker_gate.set()
                 pipeline.shutdown()
@@ -570,39 +1035,49 @@ class TestReasoningPipelineObserver(unittest.TestCase):
             self.assertTrue(translator.closed)
             self.assertTrue((Path(tmp) / "live.log").exists())
 
-    def test_pipeline_uses_llm_client_when_translator_url_empty(self) -> None:
-        calls: list[dict[str, object]] = []
-
-        class _FakeLlm:
-            def complete(self, messages, **kwargs):
-                calls.append({"messages": messages, **kwargs})
-                return types.SimpleNamespace(
-                    text=f"[RU] {messages[1]['content']}",
-                    model="openai/gpt-oss-120b",
-                )
-
+    def test_update_settings_reuses_translator_for_non_transport_and_exposes_circuit_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = _make_store(tmp)
+            stub = _StubTranslator(
+                lambda text, lang: TranslationResult(text=text, original_text=text),
+                circuit_open=True,
+            )
+            p_stub = ReasoningPipeline(_make_settings(), translator=stub, store=store)
+            try:
+                self.assertTrue(p_stub.get_stats()["circuit_open"])
+                stub.circuit_open = False
+                self.assertFalse(p_stub.get_stats()["circuit_open"])
+            finally:
+                p_stub.shutdown()
+
             pipeline = ReasoningPipeline(
-                _make_settings(translator_url="", buffer_min_chars=20, buffer_max_chars=200),
-                llm_client=_FakeLlm(),
-                store=store,
+                _make_settings(
+                    translator_url="https://example.invalid/v1",
+                    target_language="ru",
+                ),
+                store=_make_store(tmp),
             )
             try:
-                pipeline.push_delta(
-                    "Checking ctx.llm routing inside ReasoningPipeline.",
-                    session_id="s-llm",
-                    stream_id="1",
-                )
-                pipeline.end_stream("s-llm", "1", wait=True)
+                initial_translator = pipeline._get_config().translator
+                self.assertFalse(pipeline.get_stats()["circuit_open"])
 
-                self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0]["task"], "thinking_to")
-                self.assertNotIn("model", calls[0])
-                self.assertNotIn("provider", calls[0])
-                rows = store.get_last(5, session_id="s-llm")
-                self.assertEqual(len(rows), 1)
-                self.assertTrue(rows[0].translated_text.startswith("[RU] "))
+                # All non-transport settings must reuse the existing Translator
+                pipeline.update_settings(
+                    target_language="uk",
+                    auto_detect_language=False,
+                    max_concurrency=3,
+                    drain_on_stream_end_ms=500,
+                    enabled=False,
+                    write_live_log=True,
+                    keep_history_count=20,
+                )
+                self.assertIs(pipeline._get_config().translator, initial_translator)
+                self.assertEqual(pipeline._retired_translators, [])
+
+                # Transport change rebuilds Translator and retires the previous one
+                pipeline.update_settings(translator_model="other-model")
+                self.assertIsNot(pipeline._get_config().translator, initial_translator)
+                self.assertEqual(pipeline._retired_translators, [initial_translator])
             finally:
                 pipeline.shutdown()
 
@@ -633,6 +1108,66 @@ class TestContextVarPropagation(unittest.TestCase):
                 self.assertEqual(seen_values, ["profile-alpha"])
             finally:
                 _PROFILE_VAR.reset(token)
+                pipeline.shutdown()
+
+    def test_evict_expired_and_end_session_preserve_original_stream_context(self) -> None:
+        """Session B triggering eviction/shutdown must NEVER hijack Session A's bound context."""
+        clock = _FakeClock(initial_ms=1000.0)
+        delivered_contexts: list[tuple[str, str]] = []
+        done_evict = threading.Event()
+        done_end_sess = threading.Event()
+
+        def output_writer(payload: str) -> None:
+            ctx_val = _PROFILE_VAR.get()
+            delivered_contexts.append((ctx_val, payload))
+            if "Alpha-evict" in payload:
+                done_evict.set()
+            if "Alpha-endsess" in payload:
+                done_end_sess.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(buffer_min_chars=200, buffer_max_chars=500, flush_idle_ms=0),
+                translator=_StubTranslator(
+                    lambda text, lang: TranslationResult(
+                        text=f"RU:{text}",
+                        original_text=text,
+                        target_language=lang,
+                    )
+                ),
+                store=store,
+                clock_ms=clock,
+                ttl_s=1.0,
+                output_writer=output_writer,
+            )
+            try:
+                # Session A buffers sub-threshold text (no worker started yet!)
+                tok_a = _PROFILE_VAR.set("session-A-bound")
+                try:
+                    pipeline.start_stream("sess-A", "evict-1")
+                    pipeline.push_delta("Alpha-evict tail", session_id="sess-A", stream_id="evict-1")
+                    pipeline.start_stream("sess-A", "endsess-2")
+                    pipeline.push_delta("Alpha-endsess tail", session_id="sess-A", stream_id="endsess-2")
+                finally:
+                    _PROFILE_VAR.reset(tok_a)
+
+                # Session B triggers evict_expired() under Session B's context!
+                clock.advance(5000.0)
+                tok_b = _PROFILE_VAR.set("session-B-bound")
+                try:
+                    evicted = pipeline.evict_expired()
+                    self.assertEqual(evicted, 2)
+                finally:
+                    _PROFILE_VAR.reset(tok_b)
+
+                self.assertTrue(done_evict.wait(timeout=2.0))
+                self.assertTrue(done_end_sess.wait(timeout=2.0))
+
+                for ctx_val, payload in delivered_contexts:
+                    if "Alpha-" in payload:
+                        self.assertEqual(ctx_val, "session-A-bound")
+            finally:
                 pipeline.shutdown()
 
     def test_uses_agent_memory_provider_spawn_context_thread_when_available(self) -> None:
@@ -695,12 +1230,21 @@ class TestContextVarPropagation(unittest.TestCase):
             if len(seen_langs) == 1:
                 first_entered.set()
                 release_first.wait(timeout=2.0)
-            return TranslationResult(text=f"[{lang}] {text}", original_text=text, target_language=lang)
+            return TranslationResult(
+                text=f"[{lang}] {text}",
+                original_text=text,
+                target_language=lang,
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             store = _make_store(tmp)
             pipeline = ReasoningPipeline(
-                _make_settings(target_language="ru", buffer_min_chars=10, buffer_max_chars=200),
+                _make_settings(
+                    target_language="ru",
+                    buffer_min_chars=10,
+                    buffer_max_chars=200,
+                    max_concurrency=1,
+                ),
                 translator=_StubTranslator(handle),
                 store=store,
             )
@@ -721,28 +1265,6 @@ class TestContextVarPropagation(unittest.TestCase):
                 stats = pipeline.get_stats()
                 self.assertEqual(stats["translated_chunks"], 2)
                 self.assertEqual(stats["skipped_chunks"], 1)
-            finally:
-                pipeline.shutdown()
-
-    def test_update_settings_reuses_translator_when_only_language_changes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            store = _make_store(tmp)
-            pipeline = ReasoningPipeline(
-                _make_settings(
-                    translator_url="https://example.invalid/v1",
-                    target_language="ru",
-                ),
-                store=store,
-            )
-            try:
-                initial_translator = pipeline._get_config().translator
-                pipeline.update_settings(target_language="uk")
-                self.assertIs(pipeline._get_config().translator, initial_translator)
-                self.assertEqual(pipeline._retired_translators, [])
-
-                pipeline.update_settings(translator_model="other-model")
-                self.assertIsNot(pipeline._get_config().translator, initial_translator)
-                self.assertEqual(pipeline._retired_translators, [initial_translator])
             finally:
                 pipeline.shutdown()
 
