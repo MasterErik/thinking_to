@@ -30,7 +30,7 @@ from thinking_to.lang_detect import (
 )
 from thinking_to.pipeline import ReasoningPipeline, StreamKey
 from thinking_to.settings import (
-    default_translator_model_for_backend,
+    DEFAULT_TRANSLATOR_MODEL,
     format_show_reasoning_required_message,
     get_hermes_home_key,
     load_settings,
@@ -841,25 +841,18 @@ def register(ctx: Any) -> None:
 
         if sub == "backend":
             if len(tokens) < 2 or not tokens[1].strip():
-                return "Usage: /thinking-to backend <openai|deepl|gemini>"
+                return "Usage: /thinking-to backend <openai|deepl>"
             new_backend = tokens[1].strip().lower()
             err = validate_translator_backend(new_backend)
             if err is not None:
                 return f"thinking-to: invalid backend - {err}"
 
             cur = rt.pipeline.settings
-            old_backend = (cur.translator_backend or "openai").strip().lower()
-            old_default_model = default_translator_model_for_backend(old_backend)
-            new_default_model = default_translator_model_for_backend(new_backend)
-
             update_kwargs: dict[str, Any] = {"translator_backend": new_backend}
             switched_model: Optional[str] = None
-            if (
-                not (cur.translator_model or "").strip()
-                or cur.translator_model == old_default_model
-            ) and cur.translator_model != new_default_model:
-                update_kwargs["translator_model"] = new_default_model
-                switched_model = new_default_model
+            if new_backend == "openai" and not (cur.translator_model or "").strip():
+                update_kwargs["translator_model"] = DEFAULT_TRANSLATOR_MODEL
+                switched_model = DEFAULT_TRANSLATOR_MODEL
 
             if cur.api_key_env:
                 resolved_secret = _settings_mod._default_get_secret(
@@ -906,7 +899,7 @@ def register(ctx: Any) -> None:
 
         return (
             "Usage: /thinking-to <status | last [N] [session_id] | on | off | "
-            "lang <code> | backend <openai|deepl|gemini> | model <model_id>>"
+            "lang <code> | backend <openai|deepl> | model <model_id>>"
         )
 
     ctx.register_hook("on_stream_start", on_stream_start)
@@ -928,7 +921,7 @@ def register(ctx: Any) -> None:
         "thinking-to",
         handle_command,
         description="Inspect or control real-time reasoning translation.",
-        args_hint="status | last [N] [session_id] | on | off | lang <code> | backend <openai|deepl|gemini> | model <model_id>",
+        args_hint="status | last [N] [session_id] | on | off | lang <code> | backend <openai|deepl> | model <model_id>",
         busy_policy="dispatch",
     )
 

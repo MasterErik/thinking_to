@@ -1347,193 +1347,99 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertNotIn("translator_model=", status_out)
         self.assertNotIn("warning:", status_out)
 
-    def test_gemini_backend_end_to_end_and_runtime_backend_model_switching(
+    def test_runtime_backend_and_model_switching_with_gemini_openai_compat(
         self,
     ) -> None:
-        gemini_requests: list[dict[str, Any]] = []
-
-        class _GeminiHandler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0") or "0")
-                raw = self.rfile.read(length)
-                body = json.loads(raw.decode("utf-8"))
-                hdrs = {k.lower(): v for k, v in self.headers.items()}
-                gemini_requests.append(
-                    {"path": self.path, "headers": hdrs, "body": body}
-                )
-                user_text = body["contents"][0]["parts"][0]["text"]
-                if "<text>\n" in user_text and user_text.endswith("\n</text>"):
-                    inner = user_text.rsplit("<text>\n", 1)[1][: -len("\n</text>")]
-                else:
-                    inner = user_text
-                payload = json.dumps(
-                    {
-                        "candidates": [
-                            {
-                                "finishReason": "STOP",
-                                "content": {
-                                    "role": "model",
-                                    "parts": [{"text": f"[GEMINI-E2E] {inner}"}],
-                                },
-                            }
-                        ]
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-        gem_srv = ThreadingHTTPServer(("127.0.0.1", 0), _GeminiHandler)
-        g_host, g_port = gem_srv.server_address
-        gem_url = f"http://{g_host}:{g_port}/v1beta"
-        g_thread = threading.Thread(target=gem_srv.serve_forever, daemon=True)
-        g_thread.start()
-
-        try:
-            # 1) Start on Gemini backend with omitted translator_model -> defaults to gemini-3.1-flash-lite
-            with mock.patch(
-                "thinking_to.settings._default_get_secret",
-                side_effect=lambda name, default=None: (
-                    "AIzaPluginTestKey" if name == "GEMINI_API_KEY" else default
-                ),
-            ):
-                ctx = _MockPluginContext(
-                    {
-                        "translator_backend": "gemini",
-                        "translator_url": gem_url,
-                        "api_key_env": "GEMINI_API_KEY",
-                        "target_language": "ru",
-                        "buffer_min_chars": 20,
-                        "buffer_max_chars": 200,
-                        "flush_idle_ms": 0,
-                    }
-                )
-                self.ctx = ctx
-                self.plugin_mod.register(ctx)
-                self._attach_temp_store()
-
-            cmd = ctx.commands["thinking-to"]["handler"]
-            self.assertIn("backend", ctx.commands["thinking-to"]["args_hint"])
-            self.assertIn("model", ctx.commands["thinking-to"]["args_hint"])
-
-            status_out = cmd("status")
-            self.assertIn("thinking-to: on", status_out)
-            self.assertIn("backend=gemini", status_out)
-            self.assertIn("translator_model=gemini-3.1-flash-lite", status_out)
-            self.assertIn(f"translator_url={gem_url}", status_out)
-            self.assertNotIn("warning:", status_out)
-
-            # End-to-end reasoning translation on Gemini 3.1 Flash-Lite
-            ctx.hooks["on_stream_start"](session_id="s-gem", turn_id="t1")
-            ctx.hooks["on_stream_delta"](
-                session_id="s-gem",
-                turn_id="t1",
-                kind="reasoning",
-                delta="Analyzing native Gemini plugin stream.",
-            )
-            ctx.hooks["on_stream_end"](session_id="s-gem", turn_id="t1")
-            recs = self._wait_for_records(1, session_id="s-gem")
-            self.assertEqual(len(recs), 1)
-            self.assertEqual(recs[0].model, "gemini-3.1-flash-lite")
-            self.assertIn("[GEMINI-E2E]", recs[0].translated_text)
-            self.assertEqual(
-                gemini_requests[0]["headers"]["x-goog-api-key"],
-                "AIzaPluginTestKey",
-            )
-            self.assertEqual(
-                gemini_requests[0]["body"]["generationConfig"]["thinkingConfig"],
-                {"thinkingLevel": "MINIMAL"},
+        with mock.patch(
+            "thinking_to.settings._default_get_secret",
+            side_effect=lambda name, default=None: (
+                "test-api-secret:fx" if name == "TRANSLATOR_KEY" else default
+            ),
+        ):
+            ctx = self._register_with_temp_store(
+                {
+                    "translator_backend": "openai",
+                    "translator_model": "openai/gpt-oss-120b",
+                    "api_key_env": "TRANSLATOR_KEY",
+                    "target_language": "ru",
+                    "buffer_min_chars": 20,
+                    "buffer_max_chars": 200,
+                    "flush_idle_ms": 0,
+                }
             )
 
-            # 2) /thinking-to model <model_id> switches model at runtime & persists translator_model (never "model")
-            self.assertIn("Usage:", cmd("model"))
-            m_out = cmd("model gemini-2.5-flash-lite")
-            self.assertIn("gemini-2.5-flash-lite", m_out)
-            self.assertEqual(ctx.settings["translator_model"], "gemini-2.5-flash-lite")
-            self.assertIn(("translator_model", "gemini-2.5-flash-lite"), ctx.set_config_calls)
+        cmd = ctx.commands["thinking-to"]["handler"]
+        args_hint = ctx.commands["thinking-to"]["args_hint"]
+        self.assertIn("backend <openai|deepl>", args_hint)
+        self.assertIn("model <model_id>", args_hint)
+        self.assertNotIn("gemini", args_hint)
 
-            ctx.hooks["on_stream_start"](session_id="s-gem", turn_id="t2")
-            ctx.hooks["on_stream_delta"](
-                session_id="s-gem",
-                turn_id="t2",
-                kind="reasoning",
-                delta="Testing switched Gemini 2.5 Flash-Lite model.",
-            )
-            ctx.hooks["on_stream_end"](session_id="s-gem", turn_id="t2")
-            recs2 = self._wait_for_records(2, session_id="s-gem")
-            self.assertEqual(len(recs2), 2)
-            self.assertEqual(
-                gemini_requests[-1]["path"],
-                "/v1beta/models/gemini-2.5-flash-lite:generateContent",
-            )
-            self.assertEqual(
-                gemini_requests[-1]["body"]["generationConfig"]["thinkingConfig"],
-                {"thinkingBudget": 0},
-            )
+        # 1) /thinking-to model <model_id> switches model at runtime (e.g. Gemini Flash-Lite)
+        self.assertIn("Usage:", cmd("model"))
+        m_out = cmd("model gemini-3.1-flash-lite")
+        self.assertIn("gemini-3.1-flash-lite", m_out)
+        self.assertEqual(ctx.settings["translator_model"], "gemini-3.1-flash-lite")
+        self.assertIn(("translator_model", "gemini-3.1-flash-lite"), ctx.set_config_calls)
 
-            # 3) /thinking-to backend validation & preserving custom model vs switching default model
-            self.assertIn("Usage:", cmd("backend"))
-            self.assertIn("invalid backend", cmd("backend unsupported").lower())
+        ctx.hooks["on_stream_start"](session_id="s-mod", turn_id="t1")
+        ctx.hooks["on_stream_delta"](
+            session_id="s-mod",
+            turn_id="t1",
+            kind="reasoning",
+            delta="Testing runtime model switch to Gemini Flash-Lite.",
+        )
+        ctx.hooks["on_stream_end"](session_id="s-mod", turn_id="t1")
+        recs = self._wait_for_records(1, session_id="s-mod")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].model, "gemini-3.1-flash-lite")
+        self.assertEqual(self.server.requests[-1]["model"], "gemini-3.1-flash-lite")
 
-            # Custom model ("gemini-2.5-flash-lite") is preserved when switching backend
-            b_openai = cmd("backend openai")
-            self.assertIn("'openai'", b_openai)
-            self.assertEqual(ctx.settings["translator_backend"], "openai")
-            self.assertEqual(ctx.settings["translator_model"], "gemini-2.5-flash-lite")
+        # 2) /thinking-to backend validation: rejects empty, unsupported, and removed 'gemini'
+        usage_backend = cmd("backend")
+        self.assertIn("Usage: /thinking-to backend <openai|deepl>", usage_backend)
+        self.assertIn("invalid backend", cmd("backend gemini").lower())
+        self.assertIn("invalid backend", cmd("backend unsupported").lower())
 
-            # Set openai default model, then switch to gemini -> auto-switches to gemini-3.1-flash-lite & re-resolves secret
-            cmd("model openai/gpt-oss-120b")
-            with mock.patch(
-                "thinking_to.settings._default_get_secret",
-                side_effect=lambda name, default=None: (
-                    "AIzaRefreshedKey" if name == "GEMINI_API_KEY" else default
-                ),
-            ):
-                b_gem = cmd("backend gemini")
-            self.assertIn("'gemini'", b_gem)
-            self.assertIn("gemini-3.1-flash-lite", b_gem)
-            self.assertEqual(ctx.settings["translator_backend"], "gemini")
-            self.assertEqual(ctx.settings["translator_model"], "gemini-3.1-flash-lite")
-            rt = self.plugin_mod._RUNTIME_SLOT.peek()
-            assert rt is not None
-            self.assertEqual(rt.pipeline.settings.api_key, "AIzaRefreshedKey")
+        # 3) Switch openai -> deepl (re-resolves secret) and back to openai (preserves model)
+        with mock.patch(
+            "thinking_to.settings._default_get_secret",
+            side_effect=lambda name, default=None: (
+                "refreshed-key:fx" if name == "TRANSLATOR_KEY" else default
+            ),
+        ):
+            b_deepl = cmd("backend deepl")
+        self.assertIn("'deepl'", b_deepl)
+        self.assertEqual(ctx.settings["translator_backend"], "deepl")
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        assert rt is not None
+        self.assertEqual(rt.pipeline.settings.api_key, "refreshed-key:fx")
 
-            # Switch from gemini (on its default) back to openai -> switches back to openai/gpt-oss-120b
-            b_back = cmd("backend openai")
-            self.assertIn("openai/gpt-oss-120b", b_back)
-            self.assertEqual(ctx.settings["translator_model"], "openai/gpt-oss-120b")
+        b_openai = cmd("backend openai")
+        self.assertIn("'openai'", b_openai)
+        self.assertIn("gemini-3.1-flash-lite", b_openai)
+        self.assertEqual(ctx.settings["translator_backend"], "openai")
+        self.assertEqual(ctx.settings["translator_model"], "gemini-3.1-flash-lite")
 
-            # Reserved key "model" must NEVER be written
-            self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
-            self.assertNotIn("model", ctx.settings)
-        finally:
-            gem_srv.shutdown()
-            gem_srv.server_close()
-            g_thread.join(timeout=2.0)
+        # Reserved key "model" must NEVER be written
+        self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
+        self.assertNotIn("model", ctx.settings)
 
     def test_runtime_backend_switch_surfaces_missing_config_and_secret_warnings(
         self,
     ) -> None:
-        # Start on openai without api_key_env -> switching to gemini surfaces missing api_key_env warning
+        # Start on openai without api_key_env -> switching to deepl surfaces missing api_key_env warning
         ctx = self._register_with_temp_store({"target_language": "ru"})
         cmd = ctx.commands["thinking-to"]["handler"]
 
-        out = cmd("backend gemini")
-        self.assertIn("'gemini'", out)
+        out = cmd("backend deepl")
+        self.assertIn("'deepl'", out)
         self.assertIn("warning:", out)
         self.assertIn("api_key_env", out)
 
-        # Start with api_key_env set but unresolved -> switching to gemini surfaces Gemini secret warning
+        # Start with api_key_env set but unresolved -> switching to deepl surfaces DeepL secret warning
         ctx.trigger_unload()
         ctx2 = self._register_with_temp_store(
-            {"target_language": "ru", "api_key_env": "GEMINI_API_KEY"},
+            {"target_language": "ru", "api_key_env": "DEEPL_API_KEY"},
             include_translator_url=False,
         )
         cmd2 = ctx2.commands["thinking-to"]["handler"]
@@ -1541,10 +1447,10 @@ class TestPluginEntryPoint(unittest.TestCase):
             "thinking_to.settings._default_get_secret",
             return_value=None,
         ):
-            out2 = cmd2("backend gemini")
-        self.assertIn("GEMINI_API_KEY", out2)
-        self.assertIn("Gemini", out2)
-        self.assertIn("https://generativelanguage.googleapis.com/v1beta", out2)
+            out2 = cmd2("backend deepl")
+        self.assertIn("DEEPL_API_KEY", out2)
+        self.assertIn("DeepL", out2)
+        self.assertIn("https://api-free.deepl.com/v2/translate", out2)
 
 
 if __name__ == "__main__":

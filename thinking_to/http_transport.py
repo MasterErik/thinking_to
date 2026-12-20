@@ -1,9 +1,8 @@
 """Reusable hardened HTTP/1.1 keep-alive transport and circuit breaker.
 
 Pure Python 3.11+ standard library implementation with zero external dependencies.
-Shared by OpenAI-compatible (:class:`thinking_to.translator.Translator`),
-DeepL (:class:`thinking_to.deepl_translator.DeepLTranslator`), and Google Gemini
-(:class:`thinking_to.gemini_translator.GeminiTranslator`) translation clients.
+Shared by OpenAI-compatible (:class:`thinking_to.translator.Translator`) and
+DeepL (:class:`thinking_to.deepl_translator.DeepLTranslator`) translation clients.
 
 Key reliability features:
 - Thread-local HTTP/1.1 keep-alive connection pool keyed by ``(scheme, host, port)``
