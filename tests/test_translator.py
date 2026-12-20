@@ -319,6 +319,16 @@ class TestSystemPromptAndDefaults(unittest.TestCase):
         self.assertEqual(t.build_payload("x" * 500)["max_tokens"], 1500)
         self.assertEqual(t.build_payload("x" * 3000)["max_tokens"], 4096)
 
+        # Higher auto-cap when reasoning is not disabled: min 2048, len*6 in middle, max 4096
+        t_low_effort = Translator(
+            translator_url="https://api.example.com/v1",
+            model="openai/gpt-oss-120b",
+            reasoning_effort="low",
+        )
+        self.assertEqual(t_low_effort.build_payload("Hi")["max_tokens"], 2048)
+        self.assertEqual(t_low_effort.build_payload("x" * 500)["max_tokens"], 3000)
+        self.assertEqual(t_low_effort.build_payload("x" * 1000)["max_tokens"], 4096)
+
         # Explicit max_tokens positive vs 0 (disabled)
         t_explicit = Translator(
             translator_url="https://api.example.com/v1",
@@ -907,7 +917,7 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertIn("400", res2.error or "")
 
     def test_http_400_sequential_reasoning_rejections_and_cache(self) -> None:
-        """Simulates Groq rejecting `reasoning` first, then `reasoning_effort: 'none'`."""
+        """Simulates Groq rejecting `reasoning` first, then downgrading `reasoning_effort: 'none'` -> `'low'`."""
 
         def groq_style(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
             if "reasoning" in rec["body"]:
@@ -941,14 +951,110 @@ class TestTranslatorHttpMock(unittest.TestCase):
             self.assertFalse(res1.fallback)
             self.assertEqual(res1.text, "OK Groq-style.")
             self.assertEqual(len(self.state.requests), 3)
+            # Req 0: both keys, compact auto max_tokens
+            self.assertIn("reasoning", self.state.requests[0]["body"])
+            self.assertEqual(self.state.requests[0]["body"]["reasoning_effort"], "none")
+            self.assertEqual(self.state.requests[0]["body"]["max_tokens"], 256)
+            # Req 1: reasoning stripped, still trying reasoning_effort="none"
+            self.assertNotIn("reasoning", self.state.requests[1]["body"])
+            self.assertEqual(self.state.requests[1]["body"]["reasoning_effort"], "none")
+            # Req 2: downgraded to "low" (not stripped!) with higher auto max_tokens budget
+            self.assertNotIn("reasoning", self.state.requests[2]["body"])
+            self.assertEqual(self.state.requests[2]["body"]["reasoning_effort"], "low")
+            self.assertEqual(self.state.requests[2]["body"]["max_tokens"], 2048)
 
             res2 = translator.translate("Second chunk.")
             self.assertFalse(res2.fallback)
             self.assertEqual(res2.text, "OK Groq-style.")
-            # Cached rejected keys: only 1 request on second chunk
+            # Cached rejected `reasoning` + cached `"low"` effort override: only 1 request
             self.assertEqual(len(self.state.requests), 4)
             self.assertNotIn("reasoning", self.state.requests[3]["body"])
+            self.assertEqual(self.state.requests[3]["body"]["reasoning_effort"], "low")
+            self.assertEqual(self.state.requests[3]["body"]["max_tokens"], 2048)
+
+    def test_http_400_rejects_both_none_and_low_strips_and_caches_rejection(self) -> None:
+        """If both `'none'` and `'low'` are rejected (or unknown parameter), strip and cache rejection."""
+
+        def reject_all_efforts(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning" in rec["body"]:
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps({"error": {"message": "property 'reasoning' is unsupported"}}).encode("utf-8"),
+                )
+                return
+            if "reasoning_effort" in rec["body"]:
+                val = rec["body"]["reasoning_effort"]
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps(
+                        {"error": {"message": f"Invalid value '{val}' for reasoning_effort"}}
+                    ).encode("utf-8"),
+                )
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "OK stripped."}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(reject_all_efforts)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            reasoning_effort="none",
+        ) as translator:
+            res1 = translator.translate("First chunk.")
+            self.assertFalse(res1.fallback)
+            self.assertEqual(res1.text, "OK stripped.")
+            # Req 0: both -> Req 1: effort="none" -> Req 2: effort="low" -> Req 3: stripped
+            self.assertEqual(len(self.state.requests), 4)
+            self.assertEqual(self.state.requests[1]["body"]["reasoning_effort"], "none")
+            self.assertEqual(self.state.requests[2]["body"]["reasoning_effort"], "low")
             self.assertNotIn("reasoning_effort", self.state.requests[3]["body"])
+            self.assertEqual(self.state.requests[3]["body"]["max_tokens"], 2048)
+
+            # Second call uses cached rejection (no override left behind) in 1 request
+            res2 = translator.translate("Second chunk.")
+            self.assertFalse(res2.fallback)
+            self.assertEqual(len(self.state.requests), 5)
+            self.assertNotIn("reasoning", self.state.requests[4]["body"])
+            self.assertNotIn("reasoning_effort", self.state.requests[4]["body"])
+            self.assertEqual(self.state.requests[4]["body"]["max_tokens"], 2048)
+            self.assertEqual(translator._effort_overrides, {})
+
+        # Unknown parameter message skips "low" downgrade and strips immediately + caches
+        def reject_unknown_effort(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning_effort" in rec["body"]:
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps(
+                        {"error": {"message": "Unknown parameter: 'reasoning_effort'"}}
+                    ).encode("utf-8"),
+                )
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "OK unknown."}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(reject_unknown_effort)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            reasoning_effort="none",
+        ) as translator:
+            r1 = translator.translate("Chunk A.")
+            self.assertFalse(r1.fallback)
+            self.assertEqual(len(self.state.requests), 2)
+            self.assertNotIn("reasoning_effort", self.state.requests[1]["body"])
+            self.assertEqual(translator._effort_overrides, {})
+
+            r2 = translator.translate("Chunk B.")
+            self.assertFalse(r2.fallback)
+            self.assertEqual(len(self.state.requests), 3)
+            self.assertNotIn("reasoning_effort", self.state.requests[2]["body"])
 
     def test_overall_wall_clock_deadline_across_retries(self) -> None:
         release = threading.Event()
@@ -1371,6 +1477,239 @@ class TestTranslatorHttpMock(unittest.TestCase):
         self.assertTrue(result.fallback)
         self.assertEqual(result.text, original)
         self.assertIsNotNone(result.error)
+        self.assertEqual(len(self.state.requests), 1)
+
+    def test_http_200_empty_content_starvation_retries_once_and_succeeds(self) -> None:
+        # 1) Auto max_tokens (None): retries once with max_tokens removed
+        def starved_auto(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "max_tokens" in rec["body"]:
+                payload = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "reasoning": "Thinking through policy text..." * 20,
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                _send_json(handler, 200, payload)
+                return
+            ok = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Переведено после снятия лимита.",
+                            },
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(starved_auto)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            reasoning_effort="low",
+            max_tokens=None,
+        ) as translator:
+            res = translator.translate("The user switched models and now asks in Russian.")
+        self.assertFalse(res.fallback, f"Unexpected fallback: {res.error}")
+        self.assertEqual(res.text, "Переведено после снятия лимита.")
+        self.assertEqual(len(self.state.requests), 2)
+        self.assertEqual(self.state.requests[0]["body"]["max_tokens"], 2048)
+        self.assertNotIn("max_tokens", self.state.requests[1]["body"])
+
+        # 2) Explicit max_tokens: retries once with bumped max_tokens = max(4096, prev * 2)
+        def starved_explicit(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if rec["body"].get("max_tokens", 0) < 4096:
+                payload = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "reasoning_content": "Internal reasoning tokens exhausted budget",
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                _send_json(handler, 200, payload)
+                return
+            ok = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "Переведено с запасом."},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(starved_explicit)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            max_tokens=512,
+        ) as translator:
+            res2 = translator.translate("Explicit budget chunk.")
+        self.assertFalse(res2.fallback, f"Unexpected fallback: {res2.error}")
+        self.assertEqual(res2.text, "Переведено с запасом.")
+        self.assertEqual(len(self.state.requests), 2)
+        self.assertEqual(self.state.requests[0]["body"]["max_tokens"], 512)
+        self.assertEqual(self.state.requests[1]["body"]["max_tokens"], 4096)
+
+        # 3) Explicit large max_tokens (3000) -> doubles to 6000 even when finish_reason != length
+        def starved_large(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if rec["body"].get("max_tokens", 0) < 6000:
+                payload = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "reasoning": "Only reasoning emitted",
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                _send_json(handler, 200, payload)
+                return
+            ok = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "OK 6000."},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(starved_large)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            max_tokens=3000,
+        ) as translator:
+            res3 = translator.translate("Large budget chunk.")
+        self.assertFalse(res3.fallback, f"Unexpected fallback: {res3.error}")
+        self.assertEqual(res3.text, "OK 6000.")
+        self.assertEqual(len(self.state.requests), 2)
+        self.assertEqual(self.state.requests[1]["body"]["max_tokens"], 6000)
+
+    def test_empty_content_diagnostic_error_details(self) -> None:
+        # Always returns empty content with finish_reason="length" and reasoning (len=1420)
+        reasoning_text = "r" * 1420
+
+        def always_starved(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning": reasoning_text,
+                            },
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            _send_json(handler, 200, payload)
+
+        self.state.reset(always_starved)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            preserve_original_on_error=True,
+        ) as translator:
+            res = translator.translate("Still starved after retry.")
+        self.assertTrue(res.fallback)
+        # Initial attempt + 1 retry max
+        self.assertEqual(len(self.state.requests), 2)
+        self.assertIn(
+            "Response translation content is empty (finish_reason=length, reasoning_len=1420)",
+            res.error or "",
+        )
+
+        # Empty content with reasoning_content and finish_reason="stop"
+        def reasoning_content_only(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "x" * 75,
+                            },
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            _send_json(handler, 200, payload)
+
+        self.state.reset(reasoning_content_only)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            preserve_original_on_error=True,
+        ) as translator:
+            res2 = translator.translate("Reasoning content only.")
+        self.assertTrue(res2.fallback)
+        self.assertEqual(len(self.state.requests), 2)
+        self.assertIn(
+            "Response translation content is empty (finish_reason=stop, reasoning_len=75)",
+            res2.error or "",
+        )
+
+        # Empty content with finish_reason="content_filter" and no reasoning -> no retry
+        def content_filtered(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "content_filter",
+                            "message": {"role": "assistant", "content": ""},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            _send_json(handler, 200, payload)
+
+        self.state.reset(content_filtered)
+        with Translator(
+            translator_url=self.base_url,
+            model="openai/gpt-oss-120b",
+            preserve_original_on_error=True,
+        ) as translator:
+            res3 = translator.translate("Content filter test.")
+        self.assertTrue(res3.fallback)
+        self.assertEqual(len(self.state.requests), 1)
+        self.assertIn(
+            "Response translation content is empty (finish_reason=content_filter)",
+            res3.error or "",
+        )
 
     def test_preserve_original_on_error_false_raises(self) -> None:
         def error_502(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:

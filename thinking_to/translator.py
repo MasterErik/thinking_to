@@ -14,9 +14,11 @@ Key reliability features:
 - Safe HTTP 307/308 redirect handling (max 2 hops, stripping ``Authorization``
   on cross-origin redirects).
 - Single wall-clock deadline (``timeout_s``) enforced across retries and redirects,
-  bounded response reads (``max_response_bytes``), and automatic ``max_tokens`` cap.
+  bounded response reads (``max_response_bytes``), reasoning-aware automatic
+  ``max_tokens`` cap, and 1-time retry on empty-content length/reasoning starvation.
 - Sequential HTTP 400/422 retry for rejected reasoning parameters with full-body
-  inspection (up to 4096 bytes) and per-``(endpoint, model)`` cache.
+  inspection (up to 4096 bytes), per-``(endpoint, model)`` ``reasoning_effort``
+  downgrade-to-``"low"`` override cache, and rejected-key cache.
 - Thread-safe circuit breaker for consecutive auth/timeout/rate-limit/5xx/transport
   failures with cooldown and half-open probe recovery.
 - Collision-free source wrapper tags, optional read-only continuity context, and
@@ -67,6 +69,17 @@ _GENERIC_UNKNOWN_PARAM_HINTS = (
     "extra_forbidden",
     "additional properties",
 )
+
+_EFFORT_UNKNOWN_PARAM_HINTS = (
+    "unknown parameter",
+    "unrecognized",
+    "extra inputs are not permitted",
+    "extra fields not permitted",
+    "extra_forbidden",
+    "additional properties",
+)
+
+_DOWNGRADEABLE_EFFORTS = frozenset({"none", "disabled", "minimal"})
 
 _STALE_KEEPALIVE_EXC = (
     http.client.RemoteDisconnected,
@@ -472,6 +485,37 @@ def build_system_prompt(
     return "\n".join(lines)
 
 
+def _reasoning_field_len(message: Mapping[str, Any]) -> int:
+    """Return the character length of non-empty ``reasoning`` / ``reasoning_content``."""
+    best = 0
+    for key in ("reasoning", "reasoning_content"):
+        val = message.get(key)
+        length = 0
+        if isinstance(val, str):
+            if val.strip():
+                length = len(val)
+        elif isinstance(val, list):
+            parts_len = 0
+            has_text = False
+            for item in val:
+                if isinstance(item, str):
+                    parts_len += len(item)
+                    if item.strip():
+                        has_text = True
+                elif isinstance(item, Mapping):
+                    for subkey in ("text", "content", "summary"):
+                        subval = item.get(subkey)
+                        if isinstance(subval, str):
+                            parts_len += len(subval)
+                            if subval.strip():
+                                has_text = True
+            if has_text:
+                length = parts_len
+        if length > best:
+            best = length
+    return best
+
+
 def _extract_content_text(data: Any) -> str:
     """Extract non-empty assistant message content from an OpenAI-compatible JSON payload."""
     if not isinstance(data, Mapping):
@@ -497,6 +541,14 @@ def _extract_content_text(data: Any) -> str:
     if not isinstance(message, Mapping):
         raise ValueError("Response choice[0] missing 'message' object")
 
+    finish_reason_raw = first.get("finish_reason")
+    finish_reason = (
+        finish_reason_raw.strip()
+        if isinstance(finish_reason_raw, str) and finish_reason_raw.strip()
+        else None
+    )
+    reasoning_len = _reasoning_field_len(message)
+
     content = message.get("content")
     if isinstance(content, list):
         parts: list[str] = []
@@ -505,13 +557,119 @@ def _extract_content_text(data: Any) -> str:
                 parts.append(item["text"])
         content = "".join(parts)
 
+    if content is None and (
+        "content" in message
+        or (finish_reason is not None and finish_reason.lower() == "length")
+        or reasoning_len > 0
+    ):
+        content = ""
+
     if not isinstance(content, str):
         raise ValueError("Response message missing string 'content'")
 
     if not content.strip():
+        details: list[str] = []
+        if finish_reason:
+            details.append(f"finish_reason={finish_reason}")
+        if reasoning_len > 0:
+            details.append(f"reasoning_len={reasoning_len}")
+        if details:
+            raise ValueError(
+                f"Response translation content is empty ({', '.join(details)})"
+            )
         raise ValueError("Response translation content is empty")
 
     return content
+
+
+def _should_retry_empty_content(data: Any) -> bool:
+    """Return True when an HTTP 200 payload has empty content due to reasoning/length starvation."""
+    if not isinstance(data, Mapping):
+        return False
+    if "error" in data and data["error"] is not None:
+        return False
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return False
+    message = first.get("message")
+    if not isinstance(message, Mapping):
+        return False
+
+    content = message.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        content = "".join(parts)
+
+    if isinstance(content, str):
+        if content.strip():
+            return False
+    elif content is not None:
+        return False
+
+    finish_reason_raw = first.get("finish_reason")
+    finish_reason = (
+        finish_reason_raw.strip().lower()
+        if isinstance(finish_reason_raw, str)
+        else ""
+    )
+    return finish_reason == "length" or _reasoning_field_len(message) > 0
+
+
+def _is_reasoning_disabled_in_payload(payload: Mapping[str, Any]) -> bool:
+    """Return True when ``payload`` explicitly disables translator model reasoning."""
+    effort = payload.get("reasoning_effort")
+    if isinstance(effort, str):
+        effort_norm = effort.strip().lower()
+        if effort_norm in ("none", "disabled"):
+            return True
+        if effort_norm:
+            return False
+
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, Mapping):
+        if reasoning.get("enabled") is False:
+            return True
+        r_effort = reasoning.get("effort")
+        if isinstance(r_effort, str) and r_effort.strip().lower() in ("none", "disabled"):
+            return True
+
+    thinking = payload.get("thinking")
+    if isinstance(thinking, Mapping):
+        if str(thinking.get("type", "")).strip().lower() == "disabled":
+            return True
+
+    return False
+
+
+def _compute_auto_max_tokens(text: str, payload: Mapping[str, Any]) -> int:
+    """Compute automatic ``max_tokens`` budget based on whether reasoning is disabled."""
+    if _is_reasoning_disabled_in_payload(payload):
+        return max(256, min(4096, len(text) * 3))
+    return max(2048, min(4096, len(text) * 6))
+
+
+def _build_empty_content_retry_payload(
+    payload: Mapping[str, Any],
+    configured_max_tokens: Optional[int],
+) -> Optional[dict[str, Any]]:
+    """Build a single retry payload with expanded or removed ``max_tokens``."""
+    if "max_tokens" not in payload:
+        return None
+    retried = dict(payload)
+    if configured_max_tokens is None:
+        retried.pop("max_tokens", None)
+        return retried
+    current = retried.get("max_tokens")
+    if isinstance(current, int) and current > 0:
+        retried["max_tokens"] = max(4096, current * 2)
+        return retried
+    return None
 
 
 def _decode_error_body(raw_bytes: bytes, max_bytes: int = _ERROR_INSPECT_MAX_BYTES) -> str:
@@ -529,43 +687,72 @@ def _format_error_detail(raw_bytes: bytes) -> str:
     return text
 
 
-def _strip_rejected_reasoning_params(
+def _adjust_rejected_reasoning_params(
     payload: dict[str, Any],
     error_detail: str,
     added_reasoning_keys: set[str],
-) -> Optional[dict[str, Any]]:
-    """Return a copy of ``payload`` with rejected reasoning parameters removed, or ``None``."""
+    attempted_effort_downgrades: set[str],
+) -> tuple[Optional[dict[str, Any]], set[str], Optional[str]]:
+    """Downgrade or strip rejected reasoning parameters from ``payload``.
+
+    Returns ``(retry_payload, dropped_keys, downgraded_effort)``.
+    When no applicable adjustment exists, returns ``(None, set(), None)``.
+    """
     if not added_reasoning_keys:
-        return None
+        return None, set(), None
     lower = (error_detail or "").lower()
     if not lower:
-        return None
+        return None, set(), None
 
     mentions_effort = "reasoning_effort" in lower
     mentions_reasoning = bool(_REASONING_WORD_RE.search(lower))
     mentions_extra_body = "extra_body" in lower
     mentions_thinking = "thinking" in lower
+    is_unknown_param = any(hint in lower for hint in _EFFORT_UNKNOWN_PARAM_HINTS)
 
     keys_to_drop: set[str] = set()
+    downgraded_effort: Optional[str] = None
+
     if mentions_effort and "reasoning_effort" in added_reasoning_keys:
-        keys_to_drop.add("reasoning_effort")
+        current_effort = payload.get("reasoning_effort")
+        current_effort_norm = (
+            current_effort.strip().lower() if isinstance(current_effort, str) else ""
+        )
+        if (
+            not is_unknown_param
+            and current_effort_norm in _DOWNGRADEABLE_EFFORTS
+            and "low" not in attempted_effort_downgrades
+        ):
+            downgraded_effort = "low"
+        else:
+            keys_to_drop.add("reasoning_effort")
+
     if mentions_reasoning and "reasoning" in added_reasoning_keys:
         keys_to_drop.add("reasoning")
     if mentions_thinking and "thinking" in added_reasoning_keys:
         keys_to_drop.add("thinking")
     if mentions_extra_body:
         keys_to_drop.update(added_reasoning_keys)
+        if "reasoning_effort" in keys_to_drop:
+            downgraded_effort = None
 
-    if not keys_to_drop:
+    if not keys_to_drop and downgraded_effort is None:
         if any(hint in lower for hint in _GENERIC_UNKNOWN_PARAM_HINTS):
             keys_to_drop.update(added_reasoning_keys)
         else:
-            return None
+            return None, set(), None
 
     retried = {k: v for k, v in payload.items() if k not in keys_to_drop}
-    if len(retried) == len(payload):
-        return None
-    return retried
+    actual_dropped = set(payload.keys()) - set(retried.keys())
+
+    if downgraded_effort is not None and "reasoning_effort" in retried:
+        retried["reasoning_effort"] = downgraded_effort
+    else:
+        downgraded_effort = None
+
+    if not actual_dropped and downgraded_effort is None:
+        return None, set(), None
+    return retried, actual_dropped, downgraded_effort
 
 
 def _remaining_timeout(deadline: float, total_timeout_s: float) -> float:
@@ -675,6 +862,7 @@ class Translator:
         self._pool = _ConnectionPool()
         self._rejected_lock = threading.Lock()
         self._rejected_reasoning_keys: dict[tuple[str, str], set[str]] = {}
+        self._effort_overrides: dict[tuple[str, str], str] = {}
 
         self._cb_lock = threading.Lock()
         self._cb_failures: int = 0
@@ -835,11 +1023,6 @@ class Translator:
             "stream": False,
         }
 
-        if self.config.max_tokens is None:
-            payload["max_tokens"] = max(256, min(4096, len(text) * 3))
-        elif self.config.max_tokens > 0:
-            payload["max_tokens"] = int(self.config.max_tokens)
-
         added_reasoning_keys: set[str] = set()
 
         mode = (
@@ -882,6 +1065,11 @@ class Translator:
                     payload[key] = value
                     if key in ("reasoning", "reasoning_effort", "thinking"):
                         added_reasoning_keys.add(key)
+
+        if self.config.max_tokens is None:
+            payload["max_tokens"] = _compute_auto_max_tokens(text, payload)
+        elif self.config.max_tokens > 0:
+            payload["max_tokens"] = int(self.config.max_tokens)
 
         if self.config.extra_params:
             for key, value in self.config.extra_params.items():
@@ -1125,12 +1313,25 @@ class Translator:
                 in_code_fence=in_code_fence,
             )
             cache_key = (endpoint, self.config.model)
+            has_explicit_max_tokens = (
+                self.config.max_tokens is not None
+                or bool(self.config.extra_params and "max_tokens" in self.config.extra_params)
+            )
             with self._rejected_lock:
                 cached_rejected = set(self._rejected_reasoning_keys.get(cache_key, ()))
+                cached_effort_override = self._effort_overrides.get(cache_key)
             if cached_rejected:
                 for key in cached_rejected:
                     payload.pop(key, None)
                 added_reasoning_keys -= cached_rejected
+            if (
+                cached_effort_override
+                and "reasoning_effort" in payload
+                and "reasoning_effort" not in cached_rejected
+            ):
+                payload["reasoning_effort"] = cached_effort_override
+            if not has_explicit_max_tokens:
+                payload["max_tokens"] = _compute_auto_max_tokens(text, payload)
 
             headers = self._build_headers()
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1140,24 +1341,40 @@ class Translator:
             )
 
             # Retry sequentially while HTTP 400 or 422 rejects reasoning parameters
-            # (e.g. Groq rejects `reasoning` first, then `reasoning_effort: "none"`).
+            # (e.g. Groq rejects `reasoning` first, then rejects `reasoning_effort: "none"`,
+            # which downgrades to `"low"` before giving up and stripping the key).
             # Inspect up to 4096 bytes before 200-char display truncation.
-            # Always terminates because each retry strictly removes >= 1 key and
-            # shares the single overall wall-clock deadline.
+            # Always terminates because each retry strictly either drops >= 1 key
+            # or performs a single unattempted `"low"` effort downgrade, sharing
+            # the single overall wall-clock deadline.
+            attempted_effort_downgrades: set[str] = set()
+            pending_effort_override: Optional[str] = None
             while status in (400, 422) and added_reasoning_keys:
                 inspect_body = _decode_error_body(raw_bytes, max_bytes=_ERROR_INSPECT_MAX_BYTES)
-                retry_payload = _strip_rejected_reasoning_params(
-                    payload, inspect_body, added_reasoning_keys
+                retry_payload, dropped, downgraded_effort = _adjust_rejected_reasoning_params(
+                    payload,
+                    inspect_body,
+                    added_reasoning_keys,
+                    attempted_effort_downgrades,
                 )
                 if retry_payload is None:
                     break
-                dropped = added_reasoning_keys - set(retry_payload.keys())
-                if not dropped:
+                if not dropped and downgraded_effort is None:
                     break
-                with self._rejected_lock:
-                    self._rejected_reasoning_keys.setdefault(cache_key, set()).update(dropped)
+                if dropped:
+                    with self._rejected_lock:
+                        self._rejected_reasoning_keys.setdefault(cache_key, set()).update(dropped)
+                        if "reasoning_effort" in dropped:
+                            self._effort_overrides.pop(cache_key, None)
+                    if "reasoning_effort" in dropped:
+                        pending_effort_override = None
+                if downgraded_effort is not None:
+                    attempted_effort_downgrades.add(downgraded_effort)
+                    pending_effort_override = downgraded_effort
                 payload = retry_payload
                 added_reasoning_keys -= dropped
+                if not has_explicit_max_tokens:
+                    payload["max_tokens"] = _compute_auto_max_tokens(text, payload)
                 retry_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 status, reason, raw_bytes = self._send_http_post(
                     endpoint, retry_body, headers, deadline, self.config.timeout_s
@@ -1173,8 +1390,36 @@ class Translator:
                     probe_settled = True
                 raise TranslatorError(msg, status_code=status)
 
+            if pending_effort_override is not None:
+                with self._rejected_lock:
+                    rejected = self._rejected_reasoning_keys.get(cache_key)
+                    if not rejected or "reasoning_effort" not in rejected:
+                        self._effort_overrides[cache_key] = pending_effort_override
+
             decoded = raw_bytes.decode("utf-8")
             parsed = json.loads(decoded)
+
+            if _should_retry_empty_content(parsed) and (deadline - time.perf_counter()) > 0.0:
+                retry_payload = _build_empty_content_retry_payload(
+                    payload, self.config.max_tokens
+                )
+                if retry_payload is not None:
+                    retry_body = json.dumps(retry_payload, ensure_ascii=False).encode("utf-8")
+                    status, reason, raw_bytes = self._send_http_post(
+                        endpoint, retry_body, headers, deadline, self.config.timeout_s
+                    )
+                    if status < 200 or status >= 300:
+                        detail = _format_error_detail(raw_bytes)
+                        msg = f"HTTP {status} {reason}".strip()
+                        if detail:
+                            msg = f"{msg}: {detail}"
+                        if _is_circuit_breaker_status(status):
+                            self._cb_record_failure(msg, is_probe=is_probe)
+                            probe_settled = True
+                        raise TranslatorError(msg, status_code=status)
+                    decoded = raw_bytes.decode("utf-8")
+                    parsed = json.loads(decoded)
+
             translated = _strip_outer_text_tag(_extract_content_text(parsed), tag=source_tag)
 
             self._cb_record_success()
