@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from thinking_to.deepl_translator import DeepLTranslator
+from thinking_to.gemini_translator import GeminiTranslator
 from thinking_to.pipeline import ReasoningPipeline
 from thinking_to.settings import PluginSettings
 from thinking_to.store import ThoughtStore
@@ -2015,6 +2016,165 @@ class TestReasoningPipelineDeepL(unittest.TestCase):
                 stats = pipeline.get_stats()
                 self.assertTrue(stats["circuit_open"])
                 self.assertEqual(stats["fallback_chunks"], 2)
+            finally:
+                pipeline.shutdown()
+
+
+class _MockGeminiPipelineServer:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, object]] = []
+        self._lock = threading.Lock()
+        state = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                with state._lock:
+                    state.requests.append(
+                        {"path": self.path, "headers": hdrs, "body": body}
+                    )
+                user_text = body["contents"][0]["parts"][0]["text"]
+                if "<text>\n" in user_text and user_text.endswith("\n</text>"):
+                    inner = user_text.rsplit("<text>\n", 1)[1][: -len("\n</text>")]
+                else:
+                    inner = user_text
+                payload = json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "role": "model",
+                                    "parts": [{"text": f"[GEM] {inner}"}],
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        host, port = self._server.server_address
+        self.v1beta_url = f"http://{host}:{port}/v1beta"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.requests.clear()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+class TestReasoningPipelineGemini(unittest.TestCase):
+    server: _MockGeminiPipelineServer
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = _MockGeminiPipelineServer()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.close()
+
+    def setUp(self) -> None:
+        self.server.reset()
+
+    def test_gemini_backend_pipeline_end_to_end_and_settings_switching(self) -> None:
+        delivered: list[TranslationResult] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    translator_backend="gemini",
+                    translator_url=self.server.v1beta_url,
+                    translator_model="gemini-2.5-flash-lite",
+                    api_key="AIzaPipelineKey",
+                    target_language="ru",
+                    buffer_min_chars=20,
+                    buffer_max_chars=200,
+                    max_concurrency=1,
+                    adaptive_chunking=False,
+                ),
+                store=store,
+                on_chunk_delivered=lambda _k, res: delivered.append(res),
+            )
+            try:
+                tr_initial = pipeline._get_config().translator
+                self.assertIsInstance(tr_initial, GeminiTranslator)
+
+                pipeline.start_stream("s-gem", "st1")
+                pipeline.push_delta(
+                    "Translating reasoning via native Gemini Flash-Lite.",
+                    session_id="s-gem",
+                    stream_id="st1",
+                )
+                self.assertTrue(pipeline.end_stream("s-gem", "st1", wait=True))
+
+                self.assertEqual(len(self.server.requests), 1)
+                req = self.server.requests[0]
+                self.assertEqual(
+                    req["path"],
+                    "/v1beta/models/gemini-2.5-flash-lite:generateContent",
+                )
+                self.assertEqual(
+                    req["headers"]["x-goog-api-key"], "AIzaPipelineKey"
+                )
+                self.assertEqual(
+                    req["body"]["generationConfig"]["thinkingConfig"],
+                    {"thinkingBudget": 0},
+                )
+                self.assertEqual(len(delivered), 1)
+                self.assertEqual(delivered[0].model, "gemini-2.5-flash-lite")
+                self.assertTrue(delivered[0].text.startswith("[GEM] "))
+
+                # Non-transport setting update reuses GeminiTranslator
+                pipeline.update_settings(target_language="uk")
+                self.assertIs(pipeline._get_config().translator, tr_initial)
+                self.assertEqual(tr_initial.config.target_language, "uk")
+
+                # Changing translator_model rebuilds GeminiTranslator with new model
+                pipeline.update_settings(translator_model="gemini-3.1-flash-lite")
+                tr_31 = pipeline._get_config().translator
+                self.assertIsInstance(tr_31, GeminiTranslator)
+                self.assertIsNot(tr_31, tr_initial)
+                self.assertEqual(tr_31.config.model, "gemini-3.1-flash-lite")
+
+                # Skipped English chunk records gemini model label
+                pipeline.set_session_language("s-en", "en")
+                pipeline.push_delta(
+                    "Direct English reasoning skipped.",
+                    session_id="s-en",
+                    stream_id="st-en",
+                )
+                self.assertTrue(pipeline.end_stream("s-en", "st-en", wait=True))
+                en_rows = store.get_last(1, session_id="s-en")
+                self.assertEqual(len(en_rows), 1)
+                self.assertTrue(en_rows[0].skipped)
+                self.assertEqual(en_rows[0].model, "gemini-3.1-flash-lite")
+
+                # Switching backend to openai and deepl rebuilds cleanly
+                pipeline.update_settings(translator_backend="openai")
+                self.assertIsInstance(pipeline._get_config().translator, Translator)
+                pipeline.update_settings(translator_backend="deepl")
+                self.assertIsInstance(pipeline._get_config().translator, DeepLTranslator)
+                pipeline.update_settings(translator_backend="gemini")
+                self.assertIsInstance(pipeline._get_config().translator, GeminiTranslator)
             finally:
                 pipeline.shutdown()
 

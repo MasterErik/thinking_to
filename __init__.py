@@ -21,6 +21,7 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
+from thinking_to import settings as _settings_mod
 from thinking_to.lang_detect import (
     detect_user_language,
     extract_user_text,
@@ -29,11 +30,13 @@ from thinking_to.lang_detect import (
 )
 from thinking_to.pipeline import ReasoningPipeline, StreamKey
 from thinking_to.settings import (
+    default_translator_model_for_backend,
     format_show_reasoning_required_message,
     get_hermes_home_key,
     load_settings,
     resolve_cli_show_reasoning,
     resolve_stream_reasoning_deltas,
+    validate_translator_backend,
 )
 
 logger = logging.getLogger("thinking_to")
@@ -836,8 +839,74 @@ def register(ctx: Any) -> None:
             _safe_set_config(ctx, "target_language", code)
             return f"thinking-to: target_language set to '{code}'."
 
+        if sub == "backend":
+            if len(tokens) < 2 or not tokens[1].strip():
+                return "Usage: /thinking-to backend <openai|deepl|gemini>"
+            new_backend = tokens[1].strip().lower()
+            err = validate_translator_backend(new_backend)
+            if err is not None:
+                return f"thinking-to: invalid backend - {err}"
+
+            cur = rt.pipeline.settings
+            old_backend = (cur.translator_backend or "openai").strip().lower()
+            old_default_model = default_translator_model_for_backend(old_backend)
+            new_default_model = default_translator_model_for_backend(new_backend)
+
+            update_kwargs: dict[str, Any] = {"translator_backend": new_backend}
+            switched_model: Optional[str] = None
+            if (
+                not (cur.translator_model or "").strip()
+                or cur.translator_model == old_default_model
+            ) and cur.translator_model != new_default_model:
+                update_kwargs["translator_model"] = new_default_model
+                switched_model = new_default_model
+
+            if cur.api_key_env:
+                resolved_secret = _settings_mod._default_get_secret(
+                    cur.api_key_env, None
+                )
+                if resolved_secret:
+                    update_kwargs["api_key"] = str(resolved_secret).strip()
+
+            rt.pipeline.update_settings(**update_kwargs)
+            _safe_set_config(ctx, "translator_backend", new_backend)
+            if switched_model is not None:
+                _safe_set_config(ctx, "translator_model", switched_model)
+
+            s = rt.pipeline.settings
+            url_display = s.effective_translator_url or "<missing>"
+            if new_backend == "deepl":
+                msg = (
+                    f"thinking-to: translator_backend set to '{new_backend}' "
+                    f"(translator_url={url_display})."
+                )
+            else:
+                msg = (
+                    f"thinking-to: translator_backend set to '{new_backend}' "
+                    f"(translator_model={s.translator_model}, translator_url={url_display})."
+                )
+            if not s.is_configured:
+                msg += f"\nwarning: {s.missing_config_message()}"
+            api_key_warn = s.api_key_missing_warning()
+            if api_key_warn:
+                msg += f"\nwarning: {api_key_warn}"
+            return msg
+
+        if sub == "model":
+            if len(tokens) < 2 or not tokens[1].strip():
+                return "Usage: /thinking-to model <model_id>"
+            new_model = tokens[1].strip()
+            rt.pipeline.update_settings(translator_model=new_model)
+            _safe_set_config(ctx, "translator_model", new_model)
+            s = rt.pipeline.settings
+            return (
+                f"thinking-to: translator_model set to '{new_model}' "
+                f"(backend={s.translator_backend})."
+            )
+
         return (
-            "Usage: /thinking-to <status | last [N] [session_id] | on | off | lang <code>>"
+            "Usage: /thinking-to <status | last [N] [session_id] | on | off | "
+            "lang <code> | backend <openai|deepl|gemini> | model <model_id>>"
         )
 
     ctx.register_hook("on_stream_start", on_stream_start)
@@ -859,7 +928,7 @@ def register(ctx: Any) -> None:
         "thinking-to",
         handle_command,
         description="Inspect or control real-time reasoning translation.",
-        args_hint="status | last [N] [session_id] | on | off | lang <code>",
+        args_hint="status | last [N] [session_id] | on | off | lang <code> | backend <openai|deepl|gemini> | model <model_id>",
         busy_policy="dispatch",
     )
 

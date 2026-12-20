@@ -20,7 +20,9 @@ from typing import Any, Callable, Optional
 
 from thinking_to.chunker import ChunkSlice, ReasoningChunker
 from thinking_to.deepl_translator import DeepLConfig, DeepLTranslator
+from thinking_to.gemini_translator import GeminiConfig, GeminiTranslator
 from thinking_to.settings import (
+    DEFAULT_GEMINI_MODEL,
     MAX_MAX_CONCURRENCY,
     PluginSettings,
     get_hermes_home_key,
@@ -275,19 +277,35 @@ class ReasoningPipeline:
 
     @staticmethod
     def _default_model_label(cfg: PluginSettings) -> str:
-        if (cfg.translator_backend or "").strip().lower() == "deepl":
+        backend = (cfg.translator_backend or "").strip().lower()
+        if backend == "deepl":
             return "deepl"
+        if backend == "gemini":
+            return cfg.translator_model or DEFAULT_GEMINI_MODEL
         return cfg.translator_model
 
     @staticmethod
     def _build_translator(settings: PluginSettings) -> Any:
-        if (settings.translator_backend or "").strip().lower() == "deepl":
+        backend = (settings.translator_backend or "").strip().lower()
+        if backend == "deepl":
             return DeepLTranslator(
                 DeepLConfig(
                     translator_url=settings.effective_translator_url,
                     api_key=settings.api_key,
                     target_language=settings.target_language,
                     timeout_s=settings.timeout_s,
+                    preserve_original_on_error=settings.preserve_original_on_error,
+                )
+            )
+        if backend == "gemini":
+            return GeminiTranslator(
+                GeminiConfig(
+                    translator_url=settings.effective_translator_url,
+                    model=settings.translator_model or DEFAULT_GEMINI_MODEL,
+                    api_key=settings.api_key,
+                    target_language=settings.target_language,
+                    timeout_s=settings.timeout_s,
+                    reasoning_effort=settings.reasoning_effort or None,
                     preserve_original_on_error=settings.preserve_original_on_error,
                 )
             )
@@ -1237,7 +1255,7 @@ class ReasoningPipeline:
                 new_translator = old_cfg.translator
                 accepts_context = old_cfg.accepts_context
                 accepts_in_code_fence = old_cfg.accepts_in_code_fence
-                if isinstance(new_translator, (Translator, DeepLTranslator)):
+                if isinstance(new_translator, (Translator, DeepLTranslator, GeminiTranslator)):
                     new_translator.config.target_language = new_settings.target_language
                     if self._external_translator:
                         new_translator.config.timeout_s = new_settings.timeout_s

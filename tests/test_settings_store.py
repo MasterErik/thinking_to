@@ -20,6 +20,8 @@ from thinking_to.settings import (
     DEFAULT_DEEPL_FREE_URL,
     DEFAULT_DEEPL_PRO_URL,
     DEFAULT_DRAIN_ON_STREAM_END_MS,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_URL,
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_TIMEOUT_S,
@@ -27,6 +29,7 @@ from thinking_to.settings import (
     DEFAULT_TRANSLATOR_MODEL,
     SUPPORTED_TRANSLATOR_BACKENDS,
     PluginSettings,
+    default_translator_model_for_backend,
     format_show_reasoning_required_message,
     load_settings,
     resolve_cli_show_reasoning,
@@ -65,7 +68,7 @@ class TestPluginSettings(unittest.TestCase):
         self.assertEqual(settings.target_language, "")
         self.assertEqual(settings.translator_backend, "openai")
         self.assertEqual(DEFAULT_TRANSLATOR_BACKEND, "openai")
-        self.assertEqual(SUPPORTED_TRANSLATOR_BACKENDS, ("openai", "deepl"))
+        self.assertEqual(SUPPORTED_TRANSLATOR_BACKENDS, ("openai", "deepl", "gemini"))
         self.assertFalse(hasattr(settings, "mode"))
         self.assertEqual(settings.translator_url, "")
         self.assertEqual(settings.effective_translator_url, "")
@@ -579,6 +582,89 @@ class TestPluginSettings(unittest.TestCase):
         self.assertTrue(openai_ok.is_configured)
         self.assertEqual(openai_ok.missing_required_settings(), ())
         self.assertEqual(openai_ok.validation_errors(), ())
+
+    def test_gemini_backend_defaults_validation_and_api_key_warning(self) -> None:
+        self.assertIsNone(validate_translator_backend("gemini"))
+        self.assertIsNone(validate_translator_backend("  GEMINI "))
+        self.assertEqual(
+            DEFAULT_GEMINI_URL, "https://generativelanguage.googleapis.com/v1beta"
+        )
+        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-2.5-flash-lite")
+        self.assertEqual(
+            default_translator_model_for_backend("gemini"), "gemini-2.5-flash-lite"
+        )
+        self.assertEqual(
+            default_translator_model_for_backend("openai"), "openai/gpt-oss-120b"
+        )
+
+        # Missing target_language & api_key_env; translator_url optional; model defaults to gemini-2.5-flash-lite
+        empty_gemini = load_settings(_FakeCtx({"translator_backend": "gemini"}))
+        self.assertEqual(empty_gemini.translator_backend, "gemini")
+        self.assertEqual(empty_gemini.translator_model, "gemini-2.5-flash-lite")
+        self.assertEqual(empty_gemini.effective_translator_url, DEFAULT_GEMINI_URL)
+        self.assertFalse(empty_gemini.is_configured)
+        self.assertEqual(
+            empty_gemini.missing_required_settings(),
+            ("target_language", "api_key_env"),
+        )
+        self.assertNotIn("translator_url", empty_gemini.missing_config_message())
+
+        # Valid Gemini config with api_key_env resolved via secret_getter
+        ok_gemini = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "Gemini",
+                    "target_language": "ru",
+                    "api_key_env": "GEMINI_API_KEY",
+                }
+            ),
+            secret_getter=lambda name, default=None: (
+                "AIza-test-secret" if name == "GEMINI_API_KEY" else default
+            ),
+        )
+        self.assertTrue(ok_gemini.is_configured)
+        self.assertEqual(ok_gemini.translator_backend, "gemini")
+        self.assertEqual(ok_gemini.translator_model, "gemini-2.5-flash-lite")
+        self.assertEqual(ok_gemini.effective_translator_url, DEFAULT_GEMINI_URL)
+        self.assertEqual(ok_gemini.api_key_missing_warning(), "")
+        self.assertNotIn("AIza-test-secret", repr(ok_gemini))
+
+        # Explicit translator_model & custom translator_url override defaults
+        custom_gemini = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "gemini",
+                    "translator_model": "gemini-3.1-flash-lite",
+                    "translator_url": "https://proxy.example.com/gemini",
+                    "target_language": "uk",
+                    "api_key_env": "GEMINI_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: default,
+        )
+        self.assertTrue(custom_gemini.is_configured)
+        self.assertEqual(custom_gemini.translator_model, "gemini-3.1-flash-lite")
+        self.assertEqual(
+            custom_gemini.effective_translator_url, "https://proxy.example.com/gemini"
+        )
+        warn = custom_gemini.api_key_missing_warning()
+        self.assertIn("GEMINI_API_KEY", warn)
+        self.assertIn("Gemini", warn)
+
+        # Invalid custom URL on Gemini fails validation
+        bad_url_gemini = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "gemini",
+                    "translator_url": "ftp://invalid.example/v1beta",
+                    "target_language": "ru",
+                    "api_key_env": "GEMINI_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: "AIza-key",
+        )
+        self.assertFalse(bad_url_gemini.is_configured)
+        self.assertIn("translator_url", bad_url_gemini.missing_config_message())
 
 
 class TestThoughtStore(unittest.TestCase):

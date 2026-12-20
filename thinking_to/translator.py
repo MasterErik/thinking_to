@@ -65,6 +65,7 @@ _REASONING_WORD_RE = re.compile(r"(?<![a-z_])reasoning(?![a-z_])")
 
 _GENERIC_UNKNOWN_PARAM_HINTS = (
     "unknown parameter",
+    "unknown name",
     "unrecognized request argument",
     "unrecognized parameter",
     "extra inputs are not permitted",
@@ -75,6 +76,7 @@ _GENERIC_UNKNOWN_PARAM_HINTS = (
 
 _EFFORT_UNKNOWN_PARAM_HINTS = (
     "unknown parameter",
+    "unknown name",
     "unrecognized",
     "extra inputs are not permitted",
     "extra fields not permitted",
@@ -82,7 +84,28 @@ _EFFORT_UNKNOWN_PARAM_HINTS = (
     "additional properties",
 )
 
+_GEMINI_OPENAI_HOST = "generativelanguage.googleapis.com"
+_GEMINI_3PLUS_MODEL_RE = re.compile(r"^gemini-(?:[3-9]|\d{2,})(?:[.-]|$)")
 _DOWNGRADEABLE_EFFORTS = frozenset({"none", "disabled", "minimal"})
+
+
+def _is_gemini_openai_host(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlsplit(raw).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == _GEMINI_OPENAI_HOST
+
+
+def _model_prefers_minimal_effort(model: str) -> bool:
+    raw = (model or "").strip().lower()
+    if not raw:
+        return False
+    base = raw.rsplit("/", 1)[-1]
+    return bool(_GEMINI_3PLUS_MODEL_RE.match(base))
 
 _STALE_KEEPALIVE_EXC = STALE_KEEPALIVE_EXC
 _is_circuit_breaker_status = is_circuit_breaker_status
@@ -486,6 +509,8 @@ def _adjust_rejected_reasoning_params(
     error_detail: str,
     added_reasoning_keys: set[str],
     attempted_effort_downgrades: set[str],
+    *,
+    prefer_minimal_downgrade: bool = False,
 ) -> tuple[Optional[dict[str, Any]], set[str], Optional[str]]:
     """Downgrade or strip rejected reasoning parameters from ``payload``.
 
@@ -512,12 +537,17 @@ def _adjust_rejected_reasoning_params(
         current_effort_norm = (
             current_effort.strip().lower() if isinstance(current_effort, str) else ""
         )
-        if (
-            not is_unknown_param
-            and current_effort_norm in _DOWNGRADEABLE_EFFORTS
-            and "low" not in attempted_effort_downgrades
-        ):
-            downgraded_effort = "low"
+        if not is_unknown_param and current_effort_norm in _DOWNGRADEABLE_EFFORTS:
+            if (
+                current_effort_norm in ("none", "disabled")
+                and (prefer_minimal_downgrade or "minimal" in lower)
+                and "minimal" not in attempted_effort_downgrades
+            ):
+                downgraded_effort = "minimal"
+            elif "low" not in attempted_effort_downgrades:
+                downgraded_effort = "low"
+            else:
+                keys_to_drop.add("reasoning_effort")
         else:
             keys_to_drop.add("reasoning_effort")
 
@@ -739,7 +769,9 @@ class Translator:
         else:  # "auto"
             if effort:
                 include_effort = True
-                if effort.lower() in ("none", "disabled"):
+                if effort.lower() in ("none", "disabled") and not _is_gemini_openai_host(
+                    self.config.translator_url
+                ):
                     include_default_reasoning_body = True
 
         if include_effort and effort:
@@ -936,6 +968,7 @@ class Translator:
             # the single overall wall-clock deadline.
             attempted_effort_downgrades: set[str] = set()
             pending_effort_override: Optional[str] = None
+            prefer_minimal = _model_prefers_minimal_effort(self.config.model)
             while status in (400, 422) and added_reasoning_keys:
                 inspect_body = _decode_error_body(raw_bytes, max_bytes=_ERROR_INSPECT_MAX_BYTES)
                 retry_payload, dropped, downgraded_effort = _adjust_rejected_reasoning_params(
@@ -943,6 +976,7 @@ class Translator:
                     inspect_body,
                     added_reasoning_keys,
                     attempted_effort_downgrades,
+                    prefer_minimal_downgrade=prefer_minimal,
                 )
                 if retry_payload is None:
                     break

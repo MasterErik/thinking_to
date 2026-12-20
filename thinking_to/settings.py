@@ -15,9 +15,11 @@ from urllib.parse import urlsplit
 
 DEFAULT_ENABLED = True
 DEFAULT_TRANSLATOR_BACKEND = "openai"
-SUPPORTED_TRANSLATOR_BACKENDS = ("openai", "deepl")
+SUPPORTED_TRANSLATOR_BACKENDS = ("openai", "deepl", "gemini")
 DEFAULT_DEEPL_FREE_URL = "https://api-free.deepl.com/v2/translate"
 DEFAULT_DEEPL_PRO_URL = "https://api.deepl.com/v2/translate"
+DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
 DEFAULT_TRANSLATOR_MODEL = "openai/gpt-oss-120b"
 DEFAULT_BUFFER_MIN_CHARS = 120
 DEFAULT_BUFFER_MAX_CHARS = 600
@@ -54,6 +56,13 @@ def resolve_deepl_default_url(api_key: str) -> str:
     if not key or key.endswith(":fx"):
         return DEFAULT_DEEPL_FREE_URL
     return DEFAULT_DEEPL_PRO_URL
+
+
+def default_translator_model_for_backend(backend: str) -> str:
+    """Return the default ``translator_model`` for the given ``translator_backend``."""
+    if (backend or "").strip().lower() == "gemini":
+        return DEFAULT_GEMINI_MODEL
+    return DEFAULT_TRANSLATOR_MODEL
 
 
 def validate_translator_url(url: str) -> Optional[str]:
@@ -196,6 +205,8 @@ class PluginSettings:
             return raw_url
         if self._normalized_backend == "deepl":
             return resolve_deepl_default_url(self.api_key)
+        if self._normalized_backend == "gemini":
+            return DEFAULT_GEMINI_URL
         return ""
 
     @property
@@ -212,7 +223,7 @@ class PluginSettings:
                 missing.append("translator_url")
             if not (self.target_language or "").strip():
                 missing.append("target_language")
-        elif backend == "deepl":
+        elif backend in ("deepl", "gemini"):
             if not (self.target_language or "").strip():
                 missing.append("target_language")
             if not (self.api_key_env or "").strip() and not (self.api_key or "").strip():
@@ -245,6 +256,17 @@ class PluginSettings:
                     "plugins.entries.thinking-to.settings.api_key_env in config.yaml "
                     "(e.g. DEEPL_API_KEY)."
                 )
+        elif backend == "gemini":
+            if (self.translator_url or "").strip():
+                url_err = validate_translator_url(self.translator_url)
+                if url_err:
+                    errors.append(url_err)
+            if not (self.api_key_env or "").strip() and not (self.api_key or "").strip():
+                errors.append(
+                    "api_key_env is required for translator_backend='gemini'; set "
+                    "plugins.entries.thinking-to.settings.api_key_env in config.yaml "
+                    "(e.g. GEMINI_API_KEY)."
+                )
         else:
             if (self.translator_url or "").strip():
                 url_err = validate_translator_url(self.translator_url)
@@ -268,6 +290,12 @@ class PluginSettings:
                 return (
                     f"api_key_env is set to {env_name!r}, but no DeepL API key secret was resolved; "
                     f"DeepL API requests require an Authorization header and will fail without it."
+                )
+            if self._normalized_backend == "gemini":
+                return (
+                    f"api_key_env is set to {env_name!r}, but no Gemini API key secret was resolved; "
+                    f"Gemini API requests require an x-goog-api-key header (e.g. GEMINI_API_KEY) "
+                    f"and will fail without it."
                 )
             return (
                 f"api_key_env is set to {env_name!r}, but no secret was resolved; "
@@ -397,7 +425,8 @@ def load_settings(
         _raw_get("translator_backend"), DEFAULT_TRANSLATOR_BACKEND
     ).lower()
     translator_url = _as_str(_raw_get("translator_url"))
-    translator_model = _as_str(_raw_get("translator_model"), DEFAULT_TRANSLATOR_MODEL)
+    default_model = default_translator_model_for_backend(translator_backend)
+    translator_model = _as_str(_raw_get("translator_model"), default_model)
     api_key_env = _as_str(_raw_get("api_key_env"))
 
     raw_timeout = _raw_get("timeout_s")
@@ -477,6 +506,8 @@ __all__ = [
     "DEFAULT_DRAIN_ON_STREAM_END_MS",
     "DEFAULT_ENABLED",
     "DEFAULT_FLUSH_IDLE_MS",
+    "DEFAULT_GEMINI_MODEL",
+    "DEFAULT_GEMINI_URL",
     "DEFAULT_KEEP_HISTORY_COUNT",
     "DEFAULT_MAX_CONCURRENCY",
     "DEFAULT_PRESERVE_ORIGINAL_ON_ERROR",
@@ -491,6 +522,7 @@ __all__ = [
     "MIN_MAX_CONCURRENCY",
     "PluginSettings",
     "SUPPORTED_TRANSLATOR_BACKENDS",
+    "default_translator_model_for_backend",
     "format_missing_config_message",
     "format_show_reasoning_required_message",
     "get_hermes_home_key",

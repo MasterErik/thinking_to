@@ -1733,6 +1733,148 @@ class TestTranslatorHttpMock(unittest.TestCase):
             with self.assertRaises(TranslatorError):
                 translator.translate("Raise on invalid root JSON.")
 
+    def test_gemini_openai_compat_hardening_and_minimal_effort_downgrade(self) -> None:
+        # 1) generativelanguage.googleapis.com omits top-level "reasoning" in "auto" mode
+        t_google = Translator(
+            translator_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            model="gemini-2.5-flash-lite",
+            reasoning_effort="none",
+        )
+        payload = t_google.build_payload("Checking Gemini OpenAI-compat endpoint.")
+        self.assertEqual(payload.get("reasoning_effort"), "none")
+        self.assertNotIn("reasoning", payload)
+
+        # Explicit reasoning_disabled_mode="both" still honors user request
+        t_google_both = Translator(
+            translator_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            model="gemini-2.5-flash-lite",
+            reasoning_effort="none",
+            reasoning_disabled_mode="both",
+        )
+        payload_both = t_google_both.build_payload("Explicit both mode.")
+        self.assertEqual(payload_both.get("reasoning_effort"), "none")
+        self.assertEqual(payload_both.get("reasoning"), {"enabled": False})
+
+        # 2) "Unknown name" error hint strips rejected reasoning parameters cleanly
+        def google_unknown_name(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning" in rec["body"]:
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps(
+                        {
+                            "error": {
+                                "message": 'Invalid JSON payload received. Unknown name "reasoning": Cannot find field.'
+                            }
+                        }
+                    ).encode("utf-8"),
+                )
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "OK Google unknown name."}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(google_unknown_name)
+        with Translator(
+            translator_url=self.base_url,
+            model="gemini-2.5-flash-lite",
+            reasoning_effort="none",
+        ) as translator:
+            r_unk = translator.translate("Test unknown name stripping.")
+        self.assertFalse(r_unk.fallback, f"Unexpected fallback: {r_unk.error}")
+        self.assertEqual(r_unk.text, "OK Google unknown name.")
+        self.assertEqual(len(self.state.requests), 2)
+        self.assertNotIn("reasoning", self.state.requests[1]["body"])
+        self.assertEqual(self.state.requests[1]["body"]["reasoning_effort"], "none")
+
+        # 3) Gemini 3.x model downgrades "none" -> "minimal" (and caches), or -> "low" if minimal rejected
+        def gemini3_accepts_minimal(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning" in rec["body"]:
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps(
+                        {"error": {"message": 'Unknown name "reasoning": Cannot find field.'}}
+                    ).encode("utf-8"),
+                )
+                return
+            if rec["body"].get("reasoning_effort") == "none":
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps(
+                        {
+                            "error": {
+                                "message": "Invalid reasoning_effort 'none' for Gemini 3 model"
+                            }
+                        }
+                    ).encode("utf-8"),
+                )
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "OK Gemini 3 minimal."}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(gemini3_accepts_minimal)
+        with Translator(
+            translator_url=self.base_url,
+            model="gemini-3.1-flash-lite",
+            reasoning_effort="none",
+        ) as translator:
+            r1 = translator.translate("First Gemini 3 chunk.")
+            self.assertFalse(r1.fallback, f"Unexpected fallback: {r1.error}")
+            self.assertEqual(r1.text, "OK Gemini 3 minimal.")
+            self.assertEqual(len(self.state.requests), 3)
+            self.assertEqual(self.state.requests[2]["body"]["reasoning_effort"], "minimal")
+            self.assertEqual(self.state.requests[2]["body"]["max_tokens"], 2048)
+
+            # Second chunk uses cached "minimal" override in 1 request
+            r2 = translator.translate("Second Gemini 3 chunk.")
+            self.assertFalse(r2.fallback)
+            self.assertEqual(len(self.state.requests), 4)
+            self.assertEqual(self.state.requests[3]["body"]["reasoning_effort"], "minimal")
+
+        # 4) If "minimal" is also rejected on Gemini 3.x, downgrades "none" -> "minimal" -> "low"
+        def gemini3_needs_low(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+            if "reasoning" in rec["body"]:
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps(
+                        {"error": {"message": 'Unknown name "reasoning": Cannot find field.'}}
+                    ).encode("utf-8"),
+                )
+                return
+            if rec["body"].get("reasoning_effort") in ("none", "minimal"):
+                _send_json(
+                    handler,
+                    400,
+                    json.dumps(
+                        {"error": {"message": "reasoning_effort must be low, medium, or high"}}
+                    ).encode("utf-8"),
+                )
+                return
+            ok = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "OK Gemini 3 low."}}]}
+            ).encode("utf-8")
+            _send_json(handler, 200, ok)
+
+        self.state.reset(gemini3_needs_low)
+        with Translator(
+            translator_url=self.base_url,
+            model="google/gemini-3.1-pro",
+            reasoning_effort="none",
+        ) as translator:
+            r3 = translator.translate("Needs low downgrade.")
+            self.assertFalse(r3.fallback, f"Unexpected fallback: {r3.error}")
+            self.assertEqual(r3.text, "OK Gemini 3 low.")
+            self.assertEqual(len(self.state.requests), 4)
+            self.assertEqual(self.state.requests[1]["body"]["reasoning_effort"], "none")
+            self.assertEqual(self.state.requests[2]["body"]["reasoning_effort"], "minimal")
+            self.assertEqual(self.state.requests[3]["body"]["reasoning_effort"], "low")
+
     def test_network_connection_refused_fail_open_and_strict(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))

@@ -1,8 +1,9 @@
 """Reusable hardened HTTP/1.1 keep-alive transport and circuit breaker.
 
 Pure Python 3.11+ standard library implementation with zero external dependencies.
-Shared by OpenAI-compatible (:class:`thinking_to.translator.Translator`) and
-DeepL translation clients.
+Shared by OpenAI-compatible (:class:`thinking_to.translator.Translator`),
+DeepL (:class:`thinking_to.deepl_translator.DeepLTranslator`), and Google Gemini
+(:class:`thinking_to.gemini_translator.GeminiTranslator`) translation clients.
 
 Key reliability features:
 - Thread-local HTTP/1.1 keep-alive connection pool keyed by ``(scheme, host, port)``
@@ -14,7 +15,8 @@ Key reliability features:
   ``HTTPSConnection.set_tunnel`` for HTTPS targets and ``proxy_bypass_environment``
   for ``no_proxy``).
 - Safe HTTP 307/308 redirect handling (up to 2 hops by default, stripping
-  ``Authorization``, ``Proxy-Authorization``, and ``Host`` on cross-origin hops).
+  ``Authorization``, ``Proxy-Authorization``, ``X-Goog-Api-Key``, and ``Host``
+  on cross-origin hops).
 - Single wall-clock deadline enforced across retries and redirects, with bounded
   response reads (``max_response_bytes``) for both ``Content-Length`` and chunked
   responses.
@@ -632,7 +634,7 @@ class KeepAliveHttpClient:
 
         Enforces a single wall-clock ``deadline`` across stale-socket retries
         and redirect hops. Cross-origin 307/308 redirects strip ``Authorization``,
-        ``Proxy-Authorization``, and ``Host`` headers.
+        ``Proxy-Authorization``, ``X-Goog-Api-Key``, and ``Host`` headers.
         """
         if timeout_s is not None:
             eff_timeout_s = float(timeout_s)
@@ -676,7 +678,13 @@ class KeepAliveHttpClient:
                     current_headers = {
                         k: v
                         for k, v in current_headers.items()
-                        if k.lower() not in ("authorization", "proxy-authorization", "host")
+                        if k.lower()
+                        not in (
+                            "authorization",
+                            "proxy-authorization",
+                            "x-goog-api-key",
+                            "host",
+                        )
                     }
                 current_url = next_url
                 continue
