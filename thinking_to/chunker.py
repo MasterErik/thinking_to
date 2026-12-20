@@ -484,6 +484,8 @@ class ReasoningChunker:
                                     break
                                 if run_end > n:
                                     break
+                                fence_char = None
+                                fence_len = 0
                                 i = run_end
                                 at_line_start = False
                                 continue

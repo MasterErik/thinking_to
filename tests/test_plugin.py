@@ -418,6 +418,56 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertTrue(tool_ok["ok"])
         self.assertEqual(tool_ok["target_language"], "uk")
 
+    def test_gate_blocked_session_caches_check_across_deltas_and_unblocks_immediately(
+        self,
+    ) -> None:
+        ctx = self._register_with_temp_store(cli_show_reasoning=True)
+        # Reset call count on the patched resolve_cli_show_reasoning mock after register()
+        self.plugin_mod.resolve_cli_show_reasoning.reset_mock()
+
+        # 1) With on_stream_start + 10 reasoning deltas while show_reasoning=True:
+        # resolve_cli_show_reasoning must be called ONCE (on start), NOT per delta!
+        ctx.hooks["on_stream_start"](session_id="s-cached", turn_id="t1")
+        for idx in range(10):
+            ctx.hooks["on_stream_delta"](
+                session_id="s-cached",
+                turn_id="t1",
+                kind="reasoning",
+                delta=f"token {idx} ",
+            )
+        self.assertEqual(self.plugin_mod.resolve_cli_show_reasoning.call_count, 1)
+        ctx.hooks["on_stream_end"](session_id="s-cached", turn_id="t1")
+
+        # 2) Without on_stream_start + 10 reasoning deltas while show_reasoning=True:
+        # resolve_cli_show_reasoning must be called ONCE (on first delta), NOT 10 times!
+        self.plugin_mod.resolve_cli_show_reasoning.reset_mock()
+        for idx in range(10):
+            ctx.hooks["on_stream_delta"](
+                session_id="s-cached-2",
+                turn_id="t2",
+                kind="reasoning",
+                delta=f"token {idx} ",
+            )
+        self.assertEqual(self.plugin_mod.resolve_cli_show_reasoning.call_count, 1)
+
+        # 3) Flipping show_reasoning=False and invoking /thinking-to status (or pre_llm_call)
+        # clears blocked sessions and activates immediately without restart!
+        self._cli_show_reasoning = False
+        status_out = ctx.commands["thinking-to"]["handler"]("status")
+        self.assertIn("thinking-to: on", status_out)
+        self._attach_temp_store()
+
+        ctx.hooks["on_stream_delta"](
+            session_id="s-cached-2",
+            turn_id="t3",
+            kind="reasoning",
+            delta="Immediate activation after flipping show_reasoning off.",
+        )
+        ctx.hooks["on_stream_end"](session_id="s-cached-2", turn_id="t3")
+        recs = self._wait_for_records(1, session_id="s-cached-2")
+        self.assertEqual(len(recs), 1)
+        self.assertIn("Immediate activation", recs[0].translated_text)
+
     def test_warns_when_stream_reasoning_deltas_is_disabled(self) -> None:
         with self.assertLogs("thinking_to", level="WARNING") as logs:
             ctx = self._register_with_temp_store(stream_deltas_enabled=False)

@@ -640,6 +640,41 @@ class TestChunkSliceAndPureCode(unittest.TestCase):
         self.assertEqual([(s.text, s.starts_in_code_fence) for s in out_slices], out_meta)
         self.assertEqual([s.text for s in out_slices], out_plain)
 
+    def test_closing_fence_without_trailing_newline_closes_fence_on_hard_split_and_flush(
+        self,
+    ) -> None:
+        fence = chr(96) * 3
+
+        # 1) Hard-split right before '\n' when closing fence lands at buffer_max_chars
+        chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=20)
+        text = f"{fence}py\nx=12345678\n{fence}\nNow translate this prose. "
+        slices = chunker.push_slices(text)
+        slices.extend(chunker.flush_slices())
+
+        self.assertEqual("".join(s.text for s in slices), text)
+        self.assertFalse(chunker.in_code_fence)
+        prose_slices = [s for s in slices if "Now translate" in s.text or "prose" in s.text]
+        self.assertTrue(prose_slices)
+        for ps in prose_slices:
+            self.assertFalse(ps.starts_in_code_fence)
+            self.assertFalse(ps.is_pure_code)
+
+        # 2) Idle flush right at closing fence (no trailing '\n' yet), followed by prose
+        chunker2 = ReasoningChunker(buffer_min_chars=40, buffer_max_chars=120)
+        chunker2.push_slices(f"{fence}py\nx = 1\n{fence}")
+        flushed = chunker2.flush_slices(reset_state=False)
+        self.assertEqual(len(flushed), 1)
+        self.assertTrue(flushed[0].is_pure_code)
+        self.assertFalse(flushed[0].ends_in_code_fence)
+        self.assertFalse(chunker2.in_code_fence)
+
+        # Subsequent prose must NOT be treated as inside a code fence or pure code
+        prose_out = chunker2.push_slices("\nNow translate this prose clearly. ")
+        prose_out.extend(chunker2.flush_slices())
+        self.assertEqual(len(prose_out), 1)
+        self.assertFalse(prose_out[0].starts_in_code_fence)
+        self.assertFalse(prose_out[0].is_pure_code)
+
 
 if __name__ == "__main__":
     unittest.main()

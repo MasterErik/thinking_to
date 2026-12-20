@@ -6,6 +6,7 @@ import base64
 import http.client
 import json
 import socket
+import ssl
 import threading
 import time
 import unittest
@@ -487,6 +488,8 @@ class TestTranslatorHttpMock(unittest.TestCase):
             ConnectionResetError("connection reset by peer"),
             BrokenPipeError("broken pipe"),
             http.client.BadStatusLine("''"),
+            ssl.SSLEOFError("EOF occurred in violation of protocol"),
+            ssl.SSLZeroReturnError("TLS/SSL connection has been closed"),
         ]
         for err in stale_errors:
             with self.subTest(exc_type=type(err).__name__):

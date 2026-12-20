@@ -31,6 +31,7 @@ import json
 import re
 import secrets
 import socket
+import ssl
 import threading
 import time
 import urllib.request
@@ -75,6 +76,8 @@ _STALE_KEEPALIVE_EXC = (
     ConnectionResetError,
     BrokenPipeError,
     ConnectionAbortedError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
 )
 
 _ConnKey = tuple[str, str, int]  # (scheme, host, port)

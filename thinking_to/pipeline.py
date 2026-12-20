@@ -875,6 +875,7 @@ class ReasoningPipeline:
                 return
             state.last_activity_ms = now_ms
             state.target_language = eff_lang
+            was_empty = state.chunker.is_empty
             slices = state.chunker.push_slices(delta, now_ms=now_ms)
             if slices:
                 self._ensure_worker_started(state)
@@ -882,9 +883,10 @@ class ReasoningPipeline:
                     self._enqueue_slice_locked(state, sl, state.target_language)
                 state.cond.notify_all()
             elif cfg.flush_idle_ms > 0 and not state.chunker.is_empty:
-                # Start worker if not yet running so idle timeout can flush and self-terminate.
-                # Do NOT wake an already-running idle-wait worker on sub-threshold tokens.
-                if self._ensure_worker_started(state):
+                # Start worker if not yet running, or wake an untimed in_flight wait when
+                # the buffer transitions from empty -> non-empty so it switches to timed idle wait.
+                # Subsequent sub-threshold deltas (was_empty=False) do not wake the worker.
+                if self._ensure_worker_started(state) or was_empty:
                     state.cond.notify_all()
 
     def end_stream(

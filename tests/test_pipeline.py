@@ -983,6 +983,76 @@ class TestReasoningPipelineObserver(unittest.TestCase):
                 worker_gate.set()
                 pipeline.shutdown()
 
+    def test_sub_threshold_delta_while_in_flight_switches_to_timed_idle_flush(self) -> None:
+        chunk1_entered = threading.Event()
+        chunk2_started = threading.Event()
+        release_chunk1 = threading.Event()
+        delivered: list[str] = []
+
+        def handle(text: str, lang: str) -> TranslationResult:
+            if "First" in text:
+                chunk1_entered.set()
+                # Hold Chunk 1 until Chunk 2 starts concurrently via idle flush!
+                release_chunk1.wait(timeout=2.0)
+                return TranslationResult(
+                    text=f"[RU-1] {text}",
+                    original_text=text,
+                    target_language=lang,
+                )
+            chunk2_started.set()
+            return TranslationResult(
+                text=f"[RU-2] {text}",
+                original_text=text,
+                target_language=lang,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    buffer_min_chars=30,
+                    buffer_max_chars=200,
+                    flush_idle_ms=40,
+                    max_concurrency=2,
+                ),
+                translator=_StubTranslator(handle),
+                store=store,
+                on_chunk_delivered=lambda _k, res: delivered.append(res.text),
+            )
+            try:
+                pipeline.start_stream("s-inflight-idle", "st1")
+                # Chunk 1 exceeds buffer_min_chars and leaves buffer empty while in flight
+                pipeline.push_delta(
+                    "First chunk exceeds threshold cleanly. ",
+                    session_id="s-inflight-idle",
+                    stream_id="st1",
+                )
+                self.assertTrue(chunk1_entered.wait(timeout=1.5))
+                # Let worker enter untimed cond.wait() while Chunk 1 is in flight and buffer empty
+                time.sleep(0.03)
+
+                # Now send a sub-threshold Chunk 2 (buffer transitions empty -> non-empty)
+                pipeline.push_delta(
+                    "Short tail",
+                    session_id="s-inflight-idle",
+                    stream_id="st1",
+                )
+
+                # Worker MUST wake up, switch to timed 40ms idle flush, and dispatch Chunk 2
+                # BEFORE Chunk 1 finishes!
+                self.assertTrue(
+                    chunk2_started.wait(timeout=1.0),
+                    "Chunk 2 should be idle-flushed and dispatched concurrently while Chunk 1 is in flight",
+                )
+                release_chunk1.set()
+                self.assertTrue(pipeline.end_stream("s-inflight-idle", "st1", wait=True, timeout_s=2.0))
+                self.assertEqual(len(delivered), 2)
+                self.assertTrue(delivered[0].startswith("[RU-1]"))
+                self.assertTrue(delivered[1].startswith("[RU-2]"))
+            finally:
+                release_chunk1.set()
+                pipeline.shutdown()
+
     def test_update_settings_is_thread_safe_and_shutdown_closes_translator(self) -> None:
         translator = _StubTranslator(
             lambda text, lang: TranslationResult(

@@ -463,6 +463,18 @@ def register(ctx: Any) -> None:
 
     warned_post_errors: set[str] = set()
     warned_post_lock = threading.Lock()
+    gate_blocked_sessions: set[tuple[str, str]] = set()
+    gate_lock = threading.Lock()
+
+    def _check_gate_live(session_key: Optional[tuple[str, str]] = None) -> bool:
+        blocked = bool(resolve_cli_show_reasoning())
+        with gate_lock:
+            if blocked:
+                if session_key is not None:
+                    gate_blocked_sessions.add(session_key)
+            else:
+                gate_blocked_sessions.clear()
+        return blocked
 
     def _post_to_session(text: str) -> None:
         if not hasattr(ctx, "post_message"):
@@ -489,7 +501,8 @@ def register(ctx: Any) -> None:
         runtime.pipeline.update_settings(settings)
 
     def on_stream_start(**kwargs: Any) -> None:
-        if resolve_cli_show_reasoning():
+        home_key, session_id = _extract_home_and_session(kwargs)
+        if _check_gate_live((home_key, session_id)):
             return
         rt = _get_runtime()
         cfg = rt.pipeline.settings
@@ -539,11 +552,15 @@ def register(ctx: Any) -> None:
             return
 
         home_key, session_id = _extract_home_and_session(kwargs)
+        session_key = (home_key, session_id)
+        with gate_lock:
+            if session_key in gate_blocked_sessions:
+                return
         existing_rt = _RUNTIME_SLOT.peek()
         if existing_rt is None or not existing_rt.is_session_stream_active(
             home_key, session_id
         ):
-            if resolve_cli_show_reasoning():
+            if _check_gate_live(session_key):
                 return
 
         rt = _get_runtime()
@@ -561,11 +578,13 @@ def register(ctx: Any) -> None:
         )
 
     def on_stream_end(**kwargs: Any) -> None:
+        home_key, session_id = _extract_home_and_session(kwargs)
+        with gate_lock:
+            gate_blocked_sessions.discard((home_key, session_id))
         rt = _RUNTIME_SLOT.peek()
         if rt is None:
             return
         cfg = rt.pipeline.settings
-        home_key, session_id = _extract_home_and_session(kwargs)
         explicit_sid = str(kwargs["stream_id"]) if kwargs.get("stream_id") else None
         turn_id = str(kwargs["turn_id"]) if kwargs.get("turn_id") else None
         iteration = kwargs.get("iteration")
@@ -598,15 +617,17 @@ def register(ctx: Any) -> None:
                 )
 
     def on_session_end(**kwargs: Any) -> None:
+        home_key, session_id = _extract_home_and_session(kwargs)
+        with gate_lock:
+            gate_blocked_sessions.discard((home_key, session_id))
         rt = _RUNTIME_SLOT.peek()
         if rt is None:
             return
-        home_key, session_id = _extract_home_and_session(kwargs)
         rt.clear_session(home_key, session_id)
         rt.pipeline.end_session(session_id, hermes_home_key=home_key, wait=False)
 
     def on_pre_llm_call(**kwargs: Any) -> None:
-        if resolve_cli_show_reasoning():
+        if _check_gate_live():
             return None
         rt = _get_runtime()
         cfg = rt.pipeline.settings
@@ -635,7 +656,7 @@ def register(ctx: Any) -> None:
         return None
 
     def set_thinking_language_tool(args: dict[str, Any], **_kwargs: Any) -> str:
-        if resolve_cli_show_reasoning():
+        if _check_gate_live():
             return json.dumps(
                 {"ok": False, "error": format_show_reasoning_required_message()},
                 ensure_ascii=False,
@@ -662,7 +683,7 @@ def register(ctx: Any) -> None:
 
     def handle_command(raw_args: str = "", **_kwargs: Any) -> str:
         tokens = (raw_args or "").strip().split()
-        if resolve_cli_show_reasoning():
+        if _check_gate_live():
             reason = format_show_reasoning_required_message()
             if not tokens or tokens[0].lower() == "status":
                 return _format_status(None, active=False, inactive_reason=reason)
@@ -749,6 +770,8 @@ def register(ctx: Any) -> None:
     )
 
     def _on_unload() -> None:
+        with gate_lock:
+            gate_blocked_sessions.clear()
         rt = _RUNTIME_SLOT.peek()
         if rt is not None:
             try:
