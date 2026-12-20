@@ -1024,6 +1024,17 @@ class TestPluginEntryPoint(unittest.TestCase):
         ctx = self._register_with_temp_store({"buffer_min_chars": 200})
         rt = self.plugin_mod._RUNTIME_SLOT.peek()
         assert rt is not None
+        delivered_keys: list[tuple[str, str, str]] = []
+        delivered_lock = threading.Lock()
+        delivered_done = threading.Event()
+
+        def _on_delivered(key: tuple[str, str, str], _res: Any) -> None:
+            with delivered_lock:
+                delivered_keys.append(key)
+                if len(delivered_keys) >= 3:
+                    delivered_done.set()
+
+        rt.pipeline._on_chunk_delivered = _on_delivered
 
         ctx.hooks["on_stream_start"](
             hermes_home_key="home-1", session_id="s-shared", turn_id="t-same", iteration=0
@@ -1088,6 +1099,27 @@ class TestPluginEntryPoint(unittest.TestCase):
             hermes_home_key="home-2", session_id="s-shared", turn_id="t-same"
         )
         self.assertEqual(rt._sessions, {})
+
+        # Wait for all 3 non-blocking worker deliveries before tearDown cleans up temp DB
+        self.assertTrue(delivered_done.wait(timeout=3.0))
+        records = self._wait_for_records(3)
+        self.assertEqual(len(records), 3)
+        self.assertEqual(
+            set(delivered_keys),
+            {
+                ("home-1", "s-shared", "t-same:0"),
+                ("home-2", "s-shared", "t-same:0"),
+                ("home-1", "s-other", "seq-1"),
+            },
+        )
+        self.assertEqual(
+            {(r.hermes_home_key, r.session_id, r.stream_id) for r in records},
+            {
+                ("home-1", "s-shared", "t-same:0"),
+                ("home-2", "s-shared", "t-same:0"),
+                ("home-1", "s-other", "seq-1"),
+            },
+        )
 
     def test_session_state_turn_id_cleanup_and_explicit_stream_id(self) -> None:
         ctx = self._register_with_temp_store({"buffer_min_chars": 200})
