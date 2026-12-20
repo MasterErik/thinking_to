@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import unittest
 
-from thinking_to.chunker import ReasoningChunker
+from dataclasses import FrozenInstanceError
+
+from thinking_to.chunker import ChunkSlice, ReasoningChunker
 
 
 class TestReasoningChunkerValidation(unittest.TestCase):
@@ -322,6 +324,321 @@ class TestReasoningChunkerIncrementalAndLongFence(unittest.TestCase):
         self.assertTrue(meta[1][1])
         self.assertTrue(chunker.in_code_fence)
         self.assertEqual("".join(c for c, _ in meta), text)
+
+
+class TestHardSplitIndexBounds(unittest.TestCase):
+    def test_hard_split_never_exceeds_limit_when_newline_at_limit(self) -> None:
+        limit = 20
+        cases = [
+            ("exact_lf_at_limit", "a" * 20 + "\n" + "b" * 10, True),
+            ("exact_lf_at_limit_no_prefer", "a" * 20 + "\n" + "b" * 10, False),
+            ("crlf_straddling_limit", "a" * 19 + "\r\n" + "b" * 10, True),
+            ("lf_at_index_zero", "\n" + "b" * 30, True),
+            ("lf_at_limit_minus_one", "a" * 19 + "\n" + "b" * 10, True),
+            ("no_whitespace_at_all", "x" * 35, True),
+            ("backtick_run_at_limit", "a" * 18 + "```\n" + "b" * 10, True),
+            ("line_with_spaces_ending_lf_at_limit", "alpha beta gamma del\nnext", True),
+        ]
+        for label, text, prefer_newline in cases:
+            with self.subTest(label=label, prefer_newline=prefer_newline):
+                idx = ReasoningChunker._hard_split_index(
+                    text, limit, prefer_newline=prefer_newline
+                )
+                self.assertGreaterEqual(idx, 1)
+                self.assertLessEqual(idx, limit)
+
+        # Verify exact splits on key cases.
+        self.assertEqual(
+            ReasoningChunker._hard_split_index(
+                "a" * 20 + "\n" + "b" * 10, 20, prefer_newline=True
+            ),
+            20,
+        )
+        self.assertEqual(
+            ReasoningChunker._hard_split_index(
+                "a" * 19 + "\r\n" + "b" * 10, 20, prefer_newline=True
+            ),
+            19,
+        )
+        self.assertEqual(
+            ReasoningChunker._hard_split_index(
+                "\n" + "b" * 30, 20, prefer_newline=True
+            ),
+            1,
+        )
+
+    def test_code_fence_line_of_exact_max_chars_never_exceeds_buffer_max_chars(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=20)
+        text = (
+            "```python\n"
+            + "a" * 20
+            + "\n"
+            + "b" * 20
+            + "\n"
+            + "```\n"
+            + "After code."
+        )
+        slices: list[ChunkSlice] = []
+        for idx in range(0, len(text), 3):
+            slices.extend(chunker.push_slices(text[idx : idx + 3]))
+        slices.extend(chunker.flush_slices())
+
+        self.assertEqual("".join(s.text for s in slices), text)
+        for s in slices:
+            self.assertLessEqual(len(s.text), 20, f"Chunk exceeded max: {s.text!r}")
+        self.assertFalse(chunker.in_code_fence)
+
+
+class TestCjkAndClosingPunctBoundaries(unittest.TestCase):
+    def test_cjk_sentence_boundaries_without_trailing_space(self) -> None:
+        for punct in ("。", "！", "？"):
+            with self.subTest(punct=punct):
+                chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=100)
+                first = "这是一段足够长的中文测试句子" + punct
+                rest = "下一句继续"
+                chunks = chunker.push(first + rest)
+                self.assertEqual(chunks, [first])
+                self.assertEqual(chunker.pending, rest)
+
+    def test_cjk_sentence_emits_immediately_at_buffer_end(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=100)
+        sentence = "これは十分に長い日本語のテスト文です。"
+        chunks = chunker.push(sentence)
+        self.assertEqual(chunks, [sentence])
+        self.assertTrue(chunker.is_empty)
+
+    def test_cjk_keeps_closing_quotes_brackets_and_optional_space(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=100)
+        text = "彼は「これはテストです！」と言った。次の文"
+        chunks = chunker.push(text)
+        # Last safe boundary in window is after "と言った。"
+        self.assertEqual(chunks, ["彼は「これはテストです！」と言った。"])
+        self.assertEqual(chunker.pending, "次の文")
+
+        chunker2 = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=100)
+        text2 = "他说「这是一段足够长的句子。」下一句"
+        chunks2 = chunker2.push(text2)
+        self.assertEqual(chunks2, ["他说「这是一段足够长的句子。」"])
+        self.assertEqual(chunker2.pending, "下一句")
+
+        chunker3 = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=100)
+        text3 = "第一段足够长的中文测试句子。 第二段"
+        chunks3 = chunker3.push(text3)
+        self.assertEqual(chunks3, ["第一段足够长的中文测试句子。 "])
+        self.assertEqual(chunker3.pending, "第二段")
+
+    def test_cjk_punctuation_ignored_inside_inline_backticks_and_fences(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=200)
+        text = "查看 `第一句。第二句！第三句？` 然后继续"
+        self.assertEqual(chunker.push(text), [])
+        chunks = chunker.push("。结束")
+        self.assertEqual(chunks, [text + "。"])
+        self.assertEqual(chunker.pending, "结束")
+
+        fence_chunker = ReasoningChunker(buffer_min_chars=10, buffer_max_chars=200)
+        code = "```python\n# 注释一。注释二！注释三？\nx = 1\n```\n后续"
+        before_close, after_close = code.split("```\n")
+        self.assertEqual(fence_chunker.push(before_close), [])
+        out = fence_chunker.push("```\n" + after_close)
+        self.assertEqual(out, [before_close + "```\n"])
+        self.assertEqual(fence_chunker.pending, "后续")
+
+    def test_sentence_punctuation_with_closing_quotes_and_parens_before_whitespace(self) -> None:
+        cases = [
+            ('He said "This is completely finished." ', "Next step"),
+            ("Verify the output (it matches expected.) ", "Next step"),
+            ("She asked 'Does this handle quotes?' ", "Next step"),
+            ("Look at that (it actually worked!) ", "Next step"),
+            ("Он сказал: «Это полностью готово!» ", "Следующий шаг"),
+            ("Он сказал: «Это полностью готово.» ", "Следующий шаг"),
+            ("He said “This is completely finished.” ", "Next step"),
+            ("She asked “Is this really working?” ", "Next step"),
+            ('Nested closing works ("really done.") ', "Next step"),
+            ('Tab whitespace works too ("all done.")\t', "Next step"),
+        ]
+        for first, rest in cases:
+            with self.subTest(first=first):
+                chunker = ReasoningChunker(buffer_min_chars=20, buffer_max_chars=200)
+                chunks = chunker.push(first + rest)
+                self.assertEqual(chunks, [first])
+                self.assertEqual(chunker.pending, rest)
+
+    def test_closing_quotes_non_boundaries_are_not_split(self) -> None:
+        non_splitting_texts = [
+            # No whitespace after closing quote
+            'He said "This is completely finished."and kept going without space',
+            # Bare closing guillemet / typographic quote without sentence-ending punct
+            "В файле «config.yaml» хранится параметр настроек без точки",
+            "The parameter “translator_url” is required for translation",
+            # Abbreviation / ellipsis inside quotes or parens
+            'Check the options (e.g.) and verify the defaults carefully',
+            'He mentioned "Dr." Smith during the architecture review',
+            'He muttered "Wait..." and kept checking the logs',
+        ]
+        for text in non_splitting_texts:
+            with self.subTest(text=text):
+                chunker = ReasoningChunker(buffer_min_chars=20, buffer_max_chars=200)
+                self.assertEqual(chunker.push(text), [])
+                self.assertEqual(chunker.pending, text)
+
+    def test_streaming_char_by_char_across_closing_quote_boundary(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=20, buffer_max_chars=200)
+        text = 'He said "All tests pass now." Next we deploy'
+        emitted: list[str] = []
+        for ch in text:
+            emitted.extend(chunker.push(ch))
+        self.assertEqual(emitted, ['He said "All tests pass now." '])
+        self.assertEqual(chunker.pending, "Next we deploy")
+        emitted.extend(chunker.flush())
+        self.assertEqual("".join(emitted), text)
+
+
+class TestChunkSliceAndPureCode(unittest.TestCase):
+    def test_chunk_slice_is_frozen_with_slots(self) -> None:
+        sl = ChunkSlice(
+            text="x = 1\n",
+            starts_in_code_fence=True,
+            ends_in_code_fence=True,
+            is_pure_code=True,
+        )
+        self.assertEqual(sl.text, "x = 1\n")
+        self.assertTrue(sl.starts_in_code_fence)
+        self.assertTrue(sl.ends_in_code_fence)
+        self.assertTrue(sl.is_pure_code)
+        self.assertFalse(hasattr(sl, "__dict__"))
+        with self.assertRaises(FrozenInstanceError):
+            sl.text = "mutated"  # type: ignore[misc]
+
+    def test_pure_code_classification_cases(self) -> None:
+        cases = [
+            # (text, expected_starts, expected_ends, expected_is_pure_code)
+            ("Regular reasoning prose.", False, False, False),
+            ("   \n\t  ", False, False, False),
+            ("`inline_code_only()`", False, False, False),
+            ("```python\nx = 1\n```\n", False, False, True),
+            ("~~~yaml\nkey: value\n~~~\n", False, False, True),
+            ("  \n```python\nx = 1\n```\n  ", False, False, True),
+            ("```python\nx = 1\n```\n\n```bash\nls\n```\n", False, False, True),
+            ("Check this code:\n```python\nx = 1\n```\n", False, False, False),
+            ("```python\nx = 1\n```\nAfter prose.", False, False, False),
+            ("```python\nx = 1\n```\nMiddle prose\n```bash\nls\n```\n", False, False, False),
+            ("```python\nx = 1\n", False, True, True),
+            ("Intro prose:\n```python\nx = 1\n", False, True, False),
+            ("    ```python\n    indented_not_fence = 1\n", False, False, False),
+        ]
+        for text, exp_starts, exp_ends, exp_pure in cases:
+            with self.subTest(text=text):
+                chunker = ReasoningChunker(buffer_min_chars=500, buffer_max_chars=1000)
+                chunker.push_slices(text)
+                slices = chunker.flush_slices(reset_state=True)
+                self.assertEqual(len(slices), 1)
+                sl = slices[0]
+                self.assertEqual(sl.text, text)
+                self.assertEqual(sl.starts_in_code_fence, exp_starts)
+                self.assertEqual(sl.ends_in_code_fence, exp_ends)
+                self.assertEqual(sl.is_pure_code, exp_pure)
+
+    def test_multi_chunk_fenced_code_block_slice_metadata(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=20, buffer_max_chars=50)
+        text = (
+            "```python\n"
+            "alpha = 'first line inside code block'\n"
+            "beta = 'second line inside code block'\n"
+            "gamma = 'third line inside code block'\n"
+            "```\n"
+        )
+        slices: list[ChunkSlice] = []
+        for idx in range(0, len(text), 7):
+            slices.extend(chunker.push_slices(text[idx : idx + 7]))
+        slices.extend(chunker.flush_slices())
+
+        self.assertGreaterEqual(len(slices), 3)
+        self.assertEqual("".join(s.text for s in slices), text)
+
+        # First slice opens fence; middle slices stay inside; final slice closes fence.
+        self.assertFalse(slices[0].starts_in_code_fence)
+        self.assertTrue(slices[0].ends_in_code_fence)
+        self.assertTrue(slices[0].is_pure_code)
+
+        for mid in slices[1:-1]:
+            self.assertTrue(mid.starts_in_code_fence)
+            self.assertTrue(mid.ends_in_code_fence)
+            self.assertTrue(mid.is_pure_code)
+
+        self.assertTrue(slices[-1].starts_in_code_fence)
+        self.assertFalse(slices[-1].ends_in_code_fence)
+        self.assertTrue(slices[-1].is_pure_code)
+
+    def test_closing_fence_followed_by_prose_is_not_pure_code(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=20, buffer_max_chars=45)
+        part1 = "```python\nfirst_line = 'inside code block'\n"
+        part2 = "```\nThen we analyze the result. "
+
+        s1 = chunker.push_slices(part1)
+        s1.extend(chunker.push_slices(part2))
+        s1.extend(chunker.flush_slices())
+
+        self.assertEqual("".join(s.text for s in s1), part1 + part2)
+        self.assertTrue(s1[0].is_pure_code)
+        self.assertTrue(s1[0].ends_in_code_fence)
+
+        # Find the slice that contains "Then we analyze"
+        prose_slices = [s for s in s1 if "Then we analyze" in s.text]
+        self.assertEqual(len(prose_slices), 1)
+        self.assertFalse(prose_slices[0].is_pure_code)
+        self.assertFalse(prose_slices[0].ends_in_code_fence)
+
+    def test_flush_slices_reset_state_and_empty_inputs(self) -> None:
+        chunker = ReasoningChunker(buffer_min_chars=100, buffer_max_chars=200)
+        self.assertEqual(chunker.push_slices(""), [])
+        self.assertEqual(chunker.flush_slices(), [])
+
+        chunker.push_slices("```python\nx = 1\n")
+        slices = chunker.flush_slices(reset_state=False)
+        self.assertEqual(len(slices), 1)
+        self.assertFalse(slices[0].starts_in_code_fence)
+        self.assertTrue(slices[0].ends_in_code_fence)
+        self.assertTrue(slices[0].is_pure_code)
+        self.assertTrue(chunker.in_code_fence)
+
+        # Continuation chunk inside fence
+        chunker.push_slices("y = 2\n")
+        slices2 = chunker.flush_slices(reset_state=True)
+        self.assertEqual(len(slices2), 1)
+        self.assertTrue(slices2[0].starts_in_code_fence)
+        self.assertTrue(slices2[0].ends_in_code_fence)
+        self.assertTrue(slices2[0].is_pure_code)
+        self.assertFalse(chunker.in_code_fence)
+
+    def test_backward_compatible_methods_match_slices(self) -> None:
+        sample = (
+            "Intro sentence one. Intro sentence two.\n"
+            "```python\n"
+            "line_one = 'hello world'\n"
+            "line_two = 'second line'\n"
+            "```\n"
+            "Outro sentence. "
+        )
+        c_slices = ReasoningChunker(buffer_min_chars=25, buffer_max_chars=60)
+        c_meta = ReasoningChunker(buffer_min_chars=25, buffer_max_chars=60)
+        c_plain = ReasoningChunker(buffer_min_chars=25, buffer_max_chars=60)
+
+        out_slices: list[ChunkSlice] = []
+        out_meta: list[tuple[str, bool]] = []
+        out_plain: list[str] = []
+
+        for idx in range(0, len(sample), 5):
+            piece = sample[idx : idx + 5]
+            out_slices.extend(c_slices.push_slices(piece, now_ms=100))
+            out_meta.extend(c_meta.push_with_meta(piece, now_ms=100))
+            out_plain.extend(c_plain.push(piece, now_ms=100))
+
+        out_slices.extend(c_slices.flush_slices(reset_state=True))
+        out_meta.extend(c_meta.flush_with_meta(reset_state=True))
+        out_plain.extend(c_plain.flush(reset_state=True))
+
+        self.assertEqual([(s.text, s.starts_in_code_fence) for s in out_slices], out_meta)
+        self.assertEqual([s.text for s in out_slices], out_plain)
 
 
 if __name__ == "__main__":

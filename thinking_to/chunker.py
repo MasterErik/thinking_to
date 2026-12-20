@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 
 DEFAULT_BUFFER_MIN_CHARS: int = 120
 DEFAULT_BUFFER_MAX_CHARS: int = 450
@@ -77,8 +78,21 @@ _ABBREVIATIONS: frozenset[str] = frozenset(
 )
 
 _LEADING_PUNCT = "(\"'[«“‘*_-–—"
+_CLOSING_PUNCT = "\"')]”’»›“」』）】》〉"
+_CJK_SENTENCE_ENDERS: frozenset[str] = frozenset({"。", "！", "？"})
+_MAX_CLOSING_PUNCT_LOOKAHEAD: int = 8
 
 _ScanState = tuple[str | None, int, int, bool]
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkSlice:
+    """Emitted reasoning chunk with code-fence boundary and purity metadata."""
+
+    text: str
+    starts_in_code_fence: bool
+    ends_in_code_fence: bool
+    is_pure_code: bool
 
 
 def _now_ms() -> float:
@@ -89,6 +103,8 @@ def _is_non_boundary_dot(text: str, dot_idx: int) -> bool:
     """Return True if ``text[dot_idx] == '.'`` before whitespace is NOT a sentence boundary."""
     n = len(text)
     after_idx = dot_idx + 1
+    while after_idx < n and text[after_idx] in _CLOSING_PUNCT:
+        after_idx += 1
     while after_idx < n and text[after_idx] in (" ", "\t"):
         after_idx += 1
     next_char = text[after_idx] if after_idx < n else ""
@@ -243,12 +259,21 @@ class ReasoningChunker:
 
     def push(self, delta: str, now_ms: float | None = None) -> list[str]:
         """Append ``delta`` and emit any ready chunks in strict FIFO order."""
-        return [chunk for chunk, _in_fence in self.push_with_meta(delta, now_ms=now_ms)]
+        return [s.text for s in self.push_slices(delta, now_ms=now_ms)]
 
     def push_with_meta(
         self, delta: str, now_ms: float | None = None
     ) -> list[tuple[str, bool]]:
         """Append ``delta`` and emit ``(chunk, starts_in_code_fence)`` pairs in FIFO order."""
+        return [
+            (s.text, s.starts_in_code_fence)
+            for s in self.push_slices(delta, now_ms=now_ms)
+        ]
+
+    def push_slices(
+        self, delta: str, now_ms: float | None = None
+    ) -> list[ChunkSlice]:
+        """Append ``delta`` and emit :class:`ChunkSlice` objects in strict FIFO order."""
         if not delta:
             return []
 
@@ -256,7 +281,7 @@ class ReasoningChunker:
         self._buffer += delta
         self._last_delta_ms = ts
 
-        emitted: list[tuple[str, bool]] = []
+        emitted: list[ChunkSlice] = []
         while len(self._buffer) >= self.buffer_min_chars:
             split_idx = self._find_split_index()
             if split_idx is None:
@@ -264,9 +289,17 @@ class ReasoningChunker:
             starts_in_fence = self._fence_char is not None
             chunk = self._buffer[:split_idx]
             self._buffer = self._buffer[split_idx:]
-            self._advance_state(chunk, split_idx=split_idx)
+            is_pure_code = self._advance_state(chunk)
+            ends_in_fence = self._fence_char is not None
             self._last_chunk_started_in_code_fence = starts_in_fence
-            emitted.append((chunk, starts_in_fence))
+            emitted.append(
+                ChunkSlice(
+                    text=chunk,
+                    starts_in_code_fence=starts_in_fence,
+                    ends_in_code_fence=ends_in_fence,
+                    is_pure_code=is_pure_code,
+                )
+            )
 
         if not self._buffer:
             self._last_delta_ms = None
@@ -282,26 +315,29 @@ class ReasoningChunker:
 
     def flush(self, *, reset_state: bool = False) -> list[str]:
         """Emit all remaining buffered text (respecting ``buffer_max_chars``)."""
-        return [
-            chunk
-            for chunk, _in_fence in self.flush_with_meta(reset_state=reset_state)
-        ]
+        return [s.text for s in self.flush_slices(reset_state=reset_state)]
 
     def flush_with_meta(
         self, *, reset_state: bool = False
     ) -> list[tuple[str, bool]]:
         """Emit remaining ``(chunk, starts_in_code_fence)`` pairs respecting ``buffer_max_chars``."""
+        return [
+            (s.text, s.starts_in_code_fence)
+            for s in self.flush_slices(reset_state=reset_state)
+        ]
+
+    def flush_slices(self, *, reset_state: bool = False) -> list[ChunkSlice]:
+        """Emit remaining :class:`ChunkSlice` objects respecting ``buffer_max_chars``."""
         if not self._buffer:
             if reset_state:
                 self.reset()
             return []
 
-        emitted: list[tuple[str, bool]] = []
+        emitted: list[ChunkSlice] = []
         while self._buffer:
             starts_in_fence = self._fence_char is not None
             if len(self._buffer) <= self.buffer_max_chars:
                 chunk = self._buffer
-                split_idx = len(chunk)
                 self._buffer = ""
             else:
                 split_idx = self._hard_split_index(
@@ -311,9 +347,17 @@ class ReasoningChunker:
                 )
                 chunk = self._buffer[:split_idx]
                 self._buffer = self._buffer[split_idx:]
-            self._advance_state(chunk, split_idx=split_idx)
+            is_pure_code = self._advance_state(chunk)
+            ends_in_fence = self._fence_char is not None
             self._last_chunk_started_in_code_fence = starts_in_fence
-            emitted.append((chunk, starts_in_fence))
+            emitted.append(
+                ChunkSlice(
+                    text=chunk,
+                    starts_in_code_fence=starts_in_fence,
+                    ends_in_code_fence=ends_in_fence,
+                    is_pure_code=is_pure_code,
+                )
+            )
 
         self._last_delta_ms = None
         self._reset_scan_cursor()
@@ -338,6 +382,27 @@ class ReasoningChunker:
         is_final: bool = True,
     ) -> tuple[int | None, int, _ScanState]:
         """Scan ``text[start_pos:limit]`` and return ``(last_safe, next_pos, end_state)``."""
+        last_safe, next_pos, end_state, _saw_fence, _has_prose = self._scan_core(
+            text,
+            limit,
+            start_pos=start_pos,
+            initial_state=initial_state,
+            initial_safe_boundary=initial_safe_boundary,
+            is_final=is_final,
+        )
+        return last_safe, next_pos, end_state
+
+    def _scan_core(
+        self,
+        text: str,
+        limit: int,
+        *,
+        start_pos: int = 0,
+        initial_state: _ScanState | None = None,
+        initial_safe_boundary: int | None = None,
+        is_final: bool = True,
+    ) -> tuple[int | None, int, _ScanState, bool, bool]:
+        """Scan ``text[start_pos:limit]`` and track boundary, fence, and prose-outside-fence state."""
         if initial_state is None:
             fence_char = self._fence_char
             fence_len = self._fence_len
@@ -346,6 +411,8 @@ class ReasoningChunker:
         else:
             fence_char, fence_len, inline_tick_len, at_line_start = initial_state
 
+        saw_code_fence = fence_char is not None
+        has_outside_prose = False
         last_safe_boundary = initial_safe_boundary
         i = start_pos
         n = min(limit, len(text))
@@ -389,6 +456,7 @@ class ReasoningChunker:
                                 break
                             fence_char = marker
                             fence_len = run_len
+                            saw_code_fence = True
                             i = run_end
                             at_line_start = False
                             continue
@@ -438,6 +506,7 @@ class ReasoningChunker:
                     break
                 if run_end > n:
                     break
+                has_outside_prose = True
                 run_len = run_end - i
                 if inline_tick_len == 0:
                     inline_tick_len = run_len
@@ -448,6 +517,8 @@ class ReasoningChunker:
                 continue
 
             if inline_tick_len > 0:
+                if not ch.isspace():
+                    has_outside_prose = True
                 if ch == "\r":
                     if not is_final and i + 1 == n and n == len(text):
                         break
@@ -529,47 +600,79 @@ class ReasoningChunker:
                 at_line_start = True
                 continue
 
+            if ch in _CJK_SENTENCE_ENDERS:
+                has_outside_prose = True
+                j = i + 1
+                while (
+                    j < n
+                    and text[j] in _CLOSING_PUNCT
+                    and (j - i) <= _MAX_CLOSING_PUNCT_LOOKAHEAD
+                ):
+                    j += 1
+                if j < n and text[j] in (" ", "\t"):
+                    j += 1
+                last_safe_boundary = j
+                i = j
+                at_line_start = False
+                continue
+
             if ch in (".", "!", "?"):
-                if not is_final and i + 1 == n and n == len(text):
+                j = i + 1
+                while (
+                    j < n
+                    and text[j] in _CLOSING_PUNCT
+                    and (j - i) <= _MAX_CLOSING_PUNCT_LOOKAHEAD
+                ):
+                    j += 1
+                if not is_final and j == n and n == len(text):
                     break
-                if i + 1 < n and text[i + 1] in (" ", "\t"):
+                has_outside_prose = True
+                if j < n and text[j] in (" ", "\t"):
                     if ch in ("!", "?") or not _is_non_boundary_dot(text, i):
-                        last_safe_boundary = i + 2
-                        i += 2
+                        last_safe_boundary = j + 1
+                        i = j + 1
                         at_line_start = False
                         continue
 
+            if not ch.isspace():
+                has_outside_prose = True
             at_line_start = False
             i += 1
 
-        return last_safe_boundary, i, (fence_char, fence_len, inline_tick_len, at_line_start)
+        return (
+            last_safe_boundary,
+            i,
+            (fence_char, fence_len, inline_tick_len, at_line_start),
+            saw_code_fence,
+            has_outside_prose,
+        )
 
-    def _advance_state(self, chunk: str, *, split_idx: int | None = None) -> None:
-        _, _, (fence_char, fence_len, inline_tick_len, at_line_start) = (
-            self._scan_boundaries(
-                chunk,
-                len(chunk),
-                start_pos=0,
-                initial_state=(
-                    self._fence_char,
-                    self._fence_len,
-                    self._inline_tick_len,
-                    self._at_line_start,
-                ),
-                is_final=True,
-            )
+    def _advance_state(self, chunk: str) -> bool:
+        """Advance committed fence/backtick state across ``chunk`` and return ``is_pure_code``."""
+        (
+            _,
+            _,
+            (fence_char, fence_len, inline_tick_len, at_line_start),
+            saw_code_fence,
+            has_outside_prose,
+        ) = self._scan_core(
+            chunk,
+            len(chunk),
+            start_pos=0,
+            initial_state=(
+                self._fence_char,
+                self._fence_len,
+                self._inline_tick_len,
+                self._at_line_start,
+            ),
+            is_final=True,
         )
         self._fence_char = fence_char
         self._fence_len = fence_len
         self._inline_tick_len = inline_tick_len
         self._at_line_start = at_line_start
-
-        if split_idx is not None and self._scan_pos > split_idx:
-            # Scan cursor was ahead of split_idx (e.g., hard split inside a window);
-            # restart incrementally from the committed boundary state.
-            self._reset_scan_cursor()
-        else:
-            self._reset_scan_cursor()
+        self._reset_scan_cursor()
+        return bool(chunk) and saw_code_fence and not has_outside_prose
 
     def _find_split_index(self) -> int | None:
         buf = self._buffer
@@ -648,15 +751,13 @@ class ReasoningChunker:
         # Inside long code fences, prefer splitting cleanly on a newline so code lines stay intact.
         if prefer_newline:
             nl_idx = text.rfind("\n", 0, limit)
-            if nl_idx > 0:
+            if nl_idx >= 0:
                 return nl_idx + 1
-            if text[limit] == "\n":
-                return limit + 1 if limit + 1 <= n else limit
 
         # If a word ends cleanly right at `limit`, split right before the whitespace.
         if text[limit].isspace():
             if text[limit - 1] == "\r" and text[limit] == "\n" and limit > 1:
-                return limit - 1
+                return cls._back_off_fence_run(text, limit - 1)
             return cls._back_off_fence_run(text, limit)
 
         # Search backwards for nearest whitespace within [1, limit).
@@ -676,6 +777,7 @@ class ReasoningChunker:
 
 
 __all__ = [
+    "ChunkSlice",
     "DEFAULT_BUFFER_MAX_CHARS",
     "DEFAULT_BUFFER_MIN_CHARS",
     "DEFAULT_FLUSH_IDLE_MS",
