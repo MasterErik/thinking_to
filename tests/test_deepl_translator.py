@@ -21,7 +21,11 @@ from thinking_to.deepl_translator import (
     normalize_deepl_target_lang,
     normalize_deepl_url,
 )
-from thinking_to.http_transport import HttpResponse
+from thinking_to.http_transport import (
+    DEFAULT_PAYMENT_COOLDOWN_S,
+    HttpResponse,
+    is_circuit_breaker_status,
+)
 from thinking_to.translator import TranslatorError
 
 
@@ -457,6 +461,34 @@ class TestDeepLTranslator(unittest.TestCase):
             self.assertTrue(res_pro.fallback)
             self.assertIn("api.deepl.com", res_pro.error or "")
             self.assertNotIn("secret-pro-key-999", res_pro.error or "")
+
+    def test_http_402_payment_required_trips_circuit_breaker_immediately(self) -> None:
+        self.assertTrue(is_circuit_breaker_status(402))
+        secret = "deepl-402-secret-key:fx"
+        self.server.status_code = 402
+        self.server.error_body = f'{{"message": "Payment required for {secret}"}}'.encode(
+            "utf-8"
+        )
+
+        with DeepLTranslator(
+            translator_url=self.server.translate_url,
+            api_key=secret,
+            target_language="ru",
+            circuit_breaker_threshold=5,
+            circuit_breaker_cooldown_s=30.0,
+        ) as tr:
+            r1 = tr.translate("Payment required chunk.")
+            self.assertTrue(r1.fallback)
+            self.assertIn("402", r1.error or "")
+            self.assertNotIn(secret, r1.error or "")
+            self.assertTrue(tr.circuit_open)
+            remaining = tr._cb_open_until - time.monotonic()
+            self.assertGreater(remaining, DEFAULT_PAYMENT_COOLDOWN_S - 10.0)
+
+            r2 = tr.translate("Fast fail after 402.")
+            self.assertTrue(r2.fallback)
+            self.assertIn("Circuit breaker open:", r2.error or "")
+            self.assertEqual(len(self.server.requests), 1)
 
     def test_http_429_529_500_and_timeout_fail_open_and_trip_breaker(self) -> None:
         for status_code in (429, 529, 500):

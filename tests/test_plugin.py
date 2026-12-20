@@ -1397,7 +1397,7 @@ class TestPluginEntryPoint(unittest.TestCase):
         g_thread.start()
 
         try:
-            # 1) Start on Gemini backend with omitted translator_model -> defaults to gemini-2.5-flash-lite
+            # 1) Start on Gemini backend with omitted translator_model -> defaults to gemini-3.1-flash-lite
             with mock.patch(
                 "thinking_to.settings._default_get_secret",
                 side_effect=lambda name, default=None: (
@@ -1426,11 +1426,11 @@ class TestPluginEntryPoint(unittest.TestCase):
             status_out = cmd("status")
             self.assertIn("thinking-to: on", status_out)
             self.assertIn("backend=gemini", status_out)
-            self.assertIn("translator_model=gemini-2.5-flash-lite", status_out)
+            self.assertIn("translator_model=gemini-3.1-flash-lite", status_out)
             self.assertIn(f"translator_url={gem_url}", status_out)
             self.assertNotIn("warning:", status_out)
 
-            # End-to-end reasoning translation on Gemini 2.5 Flash-Lite
+            # End-to-end reasoning translation on Gemini 3.1 Flash-Lite
             ctx.hooks["on_stream_start"](session_id="s-gem", turn_id="t1")
             ctx.hooks["on_stream_delta"](
                 session_id="s-gem",
@@ -1441,7 +1441,7 @@ class TestPluginEntryPoint(unittest.TestCase):
             ctx.hooks["on_stream_end"](session_id="s-gem", turn_id="t1")
             recs = self._wait_for_records(1, session_id="s-gem")
             self.assertEqual(len(recs), 1)
-            self.assertEqual(recs[0].model, "gemini-2.5-flash-lite")
+            self.assertEqual(recs[0].model, "gemini-3.1-flash-lite")
             self.assertIn("[GEMINI-E2E]", recs[0].translated_text)
             self.assertEqual(
                 gemini_requests[0]["headers"]["x-goog-api-key"],
@@ -1449,46 +1449,46 @@ class TestPluginEntryPoint(unittest.TestCase):
             )
             self.assertEqual(
                 gemini_requests[0]["body"]["generationConfig"]["thinkingConfig"],
-                {"thinkingBudget": 0},
+                {"thinkingLevel": "MINIMAL"},
             )
 
             # 2) /thinking-to model <model_id> switches model at runtime & persists translator_model (never "model")
             self.assertIn("Usage:", cmd("model"))
-            m_out = cmd("model gemini-3.1-flash-lite")
-            self.assertIn("gemini-3.1-flash-lite", m_out)
-            self.assertEqual(ctx.settings["translator_model"], "gemini-3.1-flash-lite")
-            self.assertIn(("translator_model", "gemini-3.1-flash-lite"), ctx.set_config_calls)
+            m_out = cmd("model gemini-2.5-flash-lite")
+            self.assertIn("gemini-2.5-flash-lite", m_out)
+            self.assertEqual(ctx.settings["translator_model"], "gemini-2.5-flash-lite")
+            self.assertIn(("translator_model", "gemini-2.5-flash-lite"), ctx.set_config_calls)
 
             ctx.hooks["on_stream_start"](session_id="s-gem", turn_id="t2")
             ctx.hooks["on_stream_delta"](
                 session_id="s-gem",
                 turn_id="t2",
                 kind="reasoning",
-                delta="Testing switched Gemini 3.1 Flash-Lite model.",
+                delta="Testing switched Gemini 2.5 Flash-Lite model.",
             )
             ctx.hooks["on_stream_end"](session_id="s-gem", turn_id="t2")
             recs2 = self._wait_for_records(2, session_id="s-gem")
             self.assertEqual(len(recs2), 2)
             self.assertEqual(
                 gemini_requests[-1]["path"],
-                "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+                "/v1beta/models/gemini-2.5-flash-lite:generateContent",
             )
             self.assertEqual(
                 gemini_requests[-1]["body"]["generationConfig"]["thinkingConfig"],
-                {"thinkingLevel": "MINIMAL"},
+                {"thinkingBudget": 0},
             )
 
             # 3) /thinking-to backend validation & preserving custom model vs switching default model
             self.assertIn("Usage:", cmd("backend"))
             self.assertIn("invalid backend", cmd("backend unsupported").lower())
 
-            # Custom model ("gemini-3.1-flash-lite") is preserved when switching backend
+            # Custom model ("gemini-2.5-flash-lite") is preserved when switching backend
             b_openai = cmd("backend openai")
             self.assertIn("'openai'", b_openai)
             self.assertEqual(ctx.settings["translator_backend"], "openai")
-            self.assertEqual(ctx.settings["translator_model"], "gemini-3.1-flash-lite")
+            self.assertEqual(ctx.settings["translator_model"], "gemini-2.5-flash-lite")
 
-            # Set openai default model, then switch to gemini -> auto-switches to gemini-2.5-flash-lite & re-resolves secret
+            # Set openai default model, then switch to gemini -> auto-switches to gemini-3.1-flash-lite & re-resolves secret
             cmd("model openai/gpt-oss-120b")
             with mock.patch(
                 "thinking_to.settings._default_get_secret",
@@ -1498,9 +1498,9 @@ class TestPluginEntryPoint(unittest.TestCase):
             ):
                 b_gem = cmd("backend gemini")
             self.assertIn("'gemini'", b_gem)
-            self.assertIn("gemini-2.5-flash-lite", b_gem)
+            self.assertIn("gemini-3.1-flash-lite", b_gem)
             self.assertEqual(ctx.settings["translator_backend"], "gemini")
-            self.assertEqual(ctx.settings["translator_model"], "gemini-2.5-flash-lite")
+            self.assertEqual(ctx.settings["translator_model"], "gemini-3.1-flash-lite")
             rt = self.plugin_mod._RUNTIME_SLOT.peek()
             assert rt is not None
             self.assertEqual(rt.pipeline.settings.api_key, "AIzaRefreshedKey")

@@ -589,18 +589,18 @@ class TestPluginSettings(unittest.TestCase):
         self.assertEqual(
             DEFAULT_GEMINI_URL, "https://generativelanguage.googleapis.com/v1beta"
         )
-        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-2.5-flash-lite")
+        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-3.1-flash-lite")
         self.assertEqual(
-            default_translator_model_for_backend("gemini"), "gemini-2.5-flash-lite"
+            default_translator_model_for_backend("gemini"), "gemini-3.1-flash-lite"
         )
         self.assertEqual(
             default_translator_model_for_backend("openai"), "openai/gpt-oss-120b"
         )
 
-        # Missing target_language & api_key_env; translator_url optional; model defaults to gemini-2.5-flash-lite
+        # Missing target_language & api_key_env; translator_url optional; model defaults to gemini-3.1-flash-lite
         empty_gemini = load_settings(_FakeCtx({"translator_backend": "gemini"}))
         self.assertEqual(empty_gemini.translator_backend, "gemini")
-        self.assertEqual(empty_gemini.translator_model, "gemini-2.5-flash-lite")
+        self.assertEqual(empty_gemini.translator_model, "gemini-3.1-flash-lite")
         self.assertEqual(empty_gemini.effective_translator_url, DEFAULT_GEMINI_URL)
         self.assertFalse(empty_gemini.is_configured)
         self.assertEqual(
@@ -624,7 +624,7 @@ class TestPluginSettings(unittest.TestCase):
         )
         self.assertTrue(ok_gemini.is_configured)
         self.assertEqual(ok_gemini.translator_backend, "gemini")
-        self.assertEqual(ok_gemini.translator_model, "gemini-2.5-flash-lite")
+        self.assertEqual(ok_gemini.translator_model, "gemini-3.1-flash-lite")
         self.assertEqual(ok_gemini.effective_translator_url, DEFAULT_GEMINI_URL)
         self.assertEqual(ok_gemini.api_key_missing_warning(), "")
         self.assertNotIn("AIza-test-secret", repr(ok_gemini))
@@ -634,7 +634,7 @@ class TestPluginSettings(unittest.TestCase):
             _FakeCtx(
                 {
                     "translator_backend": "gemini",
-                    "translator_model": "gemini-3.1-flash-lite",
+                    "translator_model": "gemini-2.5-flash-lite",
                     "translator_url": "https://proxy.example.com/gemini",
                     "target_language": "uk",
                     "api_key_env": "GEMINI_API_KEY",
@@ -643,7 +643,7 @@ class TestPluginSettings(unittest.TestCase):
             secret_getter=lambda _name, default=None: default,
         )
         self.assertTrue(custom_gemini.is_configured)
-        self.assertEqual(custom_gemini.translator_model, "gemini-3.1-flash-lite")
+        self.assertEqual(custom_gemini.translator_model, "gemini-2.5-flash-lite")
         self.assertEqual(
             custom_gemini.effective_translator_url, "https://proxy.example.com/gemini"
         )

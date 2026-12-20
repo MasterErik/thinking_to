@@ -11,10 +11,10 @@ Key reliability features:
   query parameters) and scrubs secrets from error strings and ``repr``.
 - Native ``generateContent`` JSON payload with ``systemInstruction``,
   collision-free source/context tags, and generation-aware ``thinkingConfig``:
+  - Gemini 3.x/4.x models (``gemini-3*``, ``gemini-4*``) and ``-latest`` aliases
+    (e.g. ``gemini-flash-lite-latest``): ``{"thinkingLevel": "MINIMAL"}`` by default.
   - Gemini 2.5 models (``gemini-2.5-*``): ``{"thinkingBudget": 0}`` by default
     (never combined with ``thinkingLevel``).
-  - Gemini 3.x/4.x models (``gemini-3*``, ``gemini-4*``): ``{"thinkingLevel": "MINIMAL"}``
-    by default.
   - Older non-thinking models (``gemini-2.0-*``, ``gemini-1.5-*``): omits
     ``thinkingConfig``.
 - Automatic HTTP 400 retry-strip of rejected ``thinkingConfig`` cached per
@@ -42,6 +42,7 @@ from thinking_to.http_transport import (
     DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S,
     DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
     DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_PAYMENT_COOLDOWN_S,
     CircuitBreaker,
     KeepAliveHttpClient,
     decode_error_body,
@@ -68,6 +69,7 @@ _ERROR_INSPECT_MAX_BYTES = 4096
 
 _GEMINI_25_RE = re.compile(r"^gemini-2\.5(?:[.-]|$)")
 _GEMINI_3PLUS_RE = re.compile(r"^gemini-(?:[3-9]|\d{2,})(?:[.-]|$)")
+_GEMINI_LATEST_ALIAS_RE = re.compile(r"^gemini-(?:[a-z0-9-]+-)?latest$")
 _GEMINI_NON_THINKING_RE = re.compile(r"^gemini-(?:1(?:\.\d+)?|2\.0)(?:[.-]|$)")
 
 _SAFETY_FINISH_REASONS = frozenset(
@@ -159,7 +161,11 @@ def _is_thinking_model(model: str) -> bool:
         norm = norm[len("models/") :]
     if _GEMINI_NON_THINKING_RE.match(norm):
         return False
-    return bool(_GEMINI_25_RE.match(norm) or _GEMINI_3PLUS_RE.match(norm))
+    return bool(
+        _GEMINI_25_RE.match(norm)
+        or _GEMINI_3PLUS_RE.match(norm)
+        or _GEMINI_LATEST_ALIAS_RE.match(norm)
+    )
 
 
 def _build_thinking_config(
@@ -169,7 +175,8 @@ def _build_thinking_config(
     """Build mutually exclusive ``thinkingConfig`` for ``model`` and ``reasoning_effort``.
 
     - Gemini 2.5 (``gemini-2.5-*``): uses ``thinkingBudget`` (``0`` for ``none``/``disabled``/empty).
-    - Gemini 3.x/4.x+ (``gemini-3*``, ``gemini-4*``): uses ``thinkingLevel`` (``"MINIMAL"`` for ``none``/``disabled``/``minimal``/empty).
+    - Gemini 3.x/4.x+ (``gemini-3*``, ``gemini-4*``) and ``-latest`` aliases
+      (e.g. ``gemini-flash-lite-latest``): uses ``thinkingLevel`` (``"MINIMAL"`` for ``none``/``disabled``/``minimal``/empty).
     - Older non-thinking models (``gemini-2.0-*``, ``gemini-1.5-*``): returns ``None``.
     """
     norm_model = (model or "").strip().lower()
@@ -192,7 +199,7 @@ def _build_thinking_config(
         except ValueError:
             return {"thinkingBudget": 0}
 
-    if _GEMINI_3PLUS_RE.match(norm_model):
+    if _GEMINI_3PLUS_RE.match(norm_model) or _GEMINI_LATEST_ALIAS_RE.match(norm_model):
         level = _GEMINI_3PLUS_EFFORT_LEVELS.get(effort, "MINIMAL")
         return {"thinkingLevel": level}
 
@@ -756,7 +763,12 @@ class GeminiTranslator:
                 if detail:
                     msg = f"{msg}: {detail}"
                 msg = _scrub_secret(msg, api_key)
-                if is_circuit_breaker_status(resp.status):
+                if resp.status == 402:
+                    self._circuit_breaker.trip_immediately(
+                        msg, cooldown_s=DEFAULT_PAYMENT_COOLDOWN_S
+                    )
+                    probe_settled = True
+                elif is_circuit_breaker_status(resp.status):
                     self._circuit_breaker.record_failure(msg, is_probe=is_probe)
                     probe_settled = True
                 raise TranslatorError(msg, status_code=resp.status)
@@ -789,7 +801,12 @@ class GeminiTranslator:
                         if detail:
                             msg = f"{msg}: {detail}"
                         msg = _scrub_secret(msg, api_key)
-                        if is_circuit_breaker_status(resp.status):
+                        if resp.status == 402:
+                            self._circuit_breaker.trip_immediately(
+                                msg, cooldown_s=DEFAULT_PAYMENT_COOLDOWN_S
+                            )
+                            probe_settled = True
+                        elif is_circuit_breaker_status(resp.status):
                             self._circuit_breaker.record_failure(
                                 msg, is_probe=is_probe
                             )

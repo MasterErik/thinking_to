@@ -22,7 +22,7 @@ Key reliability features:
   responses.
 - Thread-safe :class:`CircuitBreaker` with failure threshold, cooldown window,
   single concurrent half-open probe, and ``trip_immediately()`` for hard quota
-  exhaustion (e.g. DeepL HTTP 456).
+  or payment exhaustion (e.g. HTTP 402 Payment Required, DeepL HTTP 456).
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3
 DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S = 30.0
+DEFAULT_PAYMENT_COOLDOWN_S = 120.0
 DEFAULT_MAX_REDIRECT_HOPS = 2
 
 _DEFAULT_TIMEOUT_S = 6.0
@@ -104,7 +105,7 @@ def format_error_detail(raw_bytes: bytes, *, max_chars: int = 200) -> str:
 
 def is_circuit_breaker_status(status: int) -> bool:
     """Return True for HTTP statuses that should count toward circuit-breaker trips."""
-    return status in (401, 403, 429) or (500 <= status < 600)
+    return status in (401, 402, 403, 429) or (500 <= status < 600)
 
 
 class CircuitBreaker:
@@ -705,6 +706,7 @@ __all__ = [
     "DEFAULT_CIRCUIT_BREAKER_THRESHOLD",
     "DEFAULT_MAX_REDIRECT_HOPS",
     "DEFAULT_MAX_RESPONSE_BYTES",
+    "DEFAULT_PAYMENT_COOLDOWN_S",
     "HttpResponse",
     "KeepAliveHttpClient",
     "STALE_KEEPALIVE_EXC",

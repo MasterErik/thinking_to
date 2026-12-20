@@ -17,6 +17,10 @@ from thinking_to.gemini_translator import (
     GeminiTranslator,
     normalize_gemini_url,
 )
+from thinking_to.http_transport import (
+    DEFAULT_PAYMENT_COOLDOWN_S,
+    is_circuit_breaker_status,
+)
 from thinking_to.translator import TranslatorError
 
 
@@ -129,17 +133,17 @@ class TestGeminiHelpers(unittest.TestCase):
         self.assertEqual(
             DEFAULT_GEMINI_URL, "https://generativelanguage.googleapis.com/v1beta"
         )
-        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-2.5-flash-lite")
+        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-3.1-flash-lite")
 
         # Empty URL -> DEFAULT_GEMINI_URL + /models/{model}:generateContent
         self.assertEqual(
-            normalize_gemini_url("", "gemini-2.5-flash-lite"),
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
+            normalize_gemini_url("", "gemini-3.1-flash-lite"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
         )
         # Leading models/ prefix stripped
         self.assertEqual(
-            normalize_gemini_url("", "models/gemini-3.1-flash-lite"),
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+            normalize_gemini_url("", "models/gemini-2.5-flash-lite"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
         )
         # Versioned base URLs
         self.assertEqual(
@@ -314,7 +318,12 @@ class TestGeminiTranslator(unittest.TestCase):
             )
 
         # Older non-thinking models omit thinkingConfig
-        for old_model in ("gemini-2.0-flash", "gemini-1.5-flash"):
+        for old_model in (
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+            "gemini-2.0-flash-latest",
+            "gemini-1.5-pro-latest",
+        ):
             payload = GeminiTranslator(
                 model=old_model,
                 reasoning_effort="none",
@@ -322,6 +331,29 @@ class TestGeminiTranslator(unittest.TestCase):
             ).build_payload("Sample text")
             self.assertNotIn("thinkingConfig", payload["generationConfig"])
             self.assertEqual(payload["generationConfig"]["maxOutputTokens"], 256)
+
+        # -latest aliases (e.g. gemini-flash-lite-latest) use thinkingLevel: "MINIMAL"
+        for alias_model in (
+            "gemini-flash-lite-latest",
+            "gemini-flash-latest",
+            "gemini-pro-latest",
+            "models/gemini-flash-lite-latest",
+        ):
+            with self.subTest(alias_model=alias_model):
+                payload_alias = GeminiTranslator(
+                    model=alias_model,
+                    reasoning_effort="none",
+                    target_language="et",
+                ).build_payload("Sample text for latest alias.")
+                self.assertEqual(
+                    payload_alias["generationConfig"]["thinkingConfig"],
+                    {"thinkingLevel": "MINIMAL"},
+                )
+                self.assertEqual(
+                    payload_alias["generationConfig"]["maxOutputTokens"], 2048
+                )
+                sys_prompt = payload_alias["systemInstruction"]["parts"][0]["text"]
+                self.assertIn("Estonian (et)", sys_prompt)
 
         # max_tokens == 0 omits maxOutputTokens
         payload_no_cap = GeminiTranslator(
@@ -587,6 +619,157 @@ class TestGeminiTranslator(unittest.TestCase):
             self.assertTrue(r3.fallback)
             self.assertIn("400", r3.error or "")
             self.assertFalse(translator.circuit_open)
+
+    def test_half_open_probe_released_on_http_400_and_safety_block(self) -> None:
+        # 1) Half-open probe hitting HTTP 400 releases probe slot so next request succeeds
+        call_count = 0
+
+        def fail_503_then_400_then_200(
+            _body: dict[str, Any], _path: str, _hdrs: dict[str, str]
+        ) -> tuple[int, bytes, Optional[dict[str, str]]]:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return 503, b'{"error": {"message": "Service unavailable"}}', None
+            if call_count == 2:
+                return 400, b'{"error": {"message": "Invalid argument: bad field"}}', None
+            return (
+                200,
+                json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "role": "model",
+                                    "parts": [{"text": "Восстановлено после 400."}],
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+                None,
+            )
+
+        self.server.custom_handler = fail_503_then_400_then_200
+        with GeminiTranslator(
+            translator_url=self.server.v1beta_url,
+            model="gemini-2.0-flash",
+            api_key="AIzaProbe400",
+            target_language="ru",
+            circuit_breaker_threshold=1,
+            circuit_breaker_cooldown_s=30.0,
+        ) as translator:
+            # Trip breaker via 503
+            r1 = translator.translate("Trip breaker.")
+            self.assertTrue(r1.fallback)
+            self.assertTrue(translator.circuit_open)
+
+            # Expire cooldown so next request runs as half-open probe
+            translator._cb_open_until = time.monotonic() - 1.0
+            r2 = translator.translate("Half-open probe hits 400.")
+            self.assertTrue(r2.fallback)
+            self.assertIn("400", r2.error or "")
+            self.assertFalse(translator._circuit_breaker._probe_in_flight)
+
+            # Next request must NOT be stuck with "probe in progress" and succeeds
+            r3 = translator.translate("Recovered after 400 probe.")
+            self.assertFalse(r3.fallback, f"Unexpected fallback: {r3.error}")
+            self.assertEqual(r3.text, "Восстановлено после 400.")
+            self.assertFalse(translator.circuit_open)
+            self.assertEqual(len(self.server.requests), 3)
+
+        # 2) Half-open probe hitting safety block releases probe slot so next request succeeds
+        self.server.reset()
+        safety_calls = 0
+
+        def fail_503_then_safety_then_200(
+            _body: dict[str, Any], _path: str, _hdrs: dict[str, str]
+        ) -> tuple[int, bytes, Optional[dict[str, str]]]:
+            nonlocal safety_calls
+            safety_calls += 1
+            if safety_calls == 1:
+                return 503, b'{"error": {"message": "Service unavailable"}}', None
+            if safety_calls == 2:
+                return (
+                    200,
+                    json.dumps({"promptFeedback": {"blockReason": "SAFETY"}}).encode(
+                        "utf-8"
+                    ),
+                    None,
+                )
+            return (
+                200,
+                json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "role": "model",
+                                    "parts": [{"text": "Восстановлено после SAFETY."}],
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+                None,
+            )
+
+        self.server.custom_handler = fail_503_then_safety_then_200
+        with GeminiTranslator(
+            translator_url=self.server.v1beta_url,
+            model="gemini-3.1-flash-lite",
+            api_key="AIzaProbeSafety",
+            target_language="ru",
+            circuit_breaker_threshold=1,
+            circuit_breaker_cooldown_s=30.0,
+        ) as translator:
+            r1 = translator.translate("Trip breaker.")
+            self.assertTrue(r1.fallback)
+            self.assertTrue(translator.circuit_open)
+
+            translator._cb_open_until = time.monotonic() - 1.0
+            r2 = translator.translate("Half-open probe hits safety block.")
+            self.assertTrue(r2.fallback)
+            self.assertIn("blockReason=SAFETY", r2.error or "")
+            self.assertFalse(translator._circuit_breaker._probe_in_flight)
+
+            r3 = translator.translate("Recovered after safety probe.")
+            self.assertFalse(r3.fallback, f"Unexpected fallback: {r3.error}")
+            self.assertEqual(r3.text, "Восстановлено после SAFETY.")
+            self.assertFalse(translator.circuit_open)
+            self.assertEqual(len(self.server.requests), 3)
+
+    def test_http_402_payment_required_trips_circuit_breaker_immediately(self) -> None:
+        self.assertTrue(is_circuit_breaker_status(402))
+        secret = "AIzaDepletedCreditsKey402"
+        self.server.status_code = 402
+        self.server.error_body = (
+            f'{{"error": {{"message": "Credits depleted for {secret}"}}}}'.encode("utf-8")
+        )
+        with GeminiTranslator(
+            translator_url=self.server.v1beta_url,
+            model="gemini-3.1-flash-lite",
+            api_key=secret,
+            target_language="ru",
+            circuit_breaker_threshold=5,
+            circuit_breaker_cooldown_s=30.0,
+        ) as translator:
+            r1 = translator.translate("First 402 trips immediately.")
+            self.assertTrue(r1.fallback)
+            self.assertIn("402", r1.error or "")
+            self.assertNotIn(secret, r1.error or "")
+            self.assertIn("***", r1.error or "")
+            self.assertTrue(translator.circuit_open)
+            remaining = translator._cb_open_until - time.monotonic()
+            self.assertGreater(remaining, DEFAULT_PAYMENT_COOLDOWN_S - 10.0)
+
+            # Second request fast-fails without hitting server
+            r2 = translator.translate("Fast fail after 402.")
+            self.assertTrue(r2.fallback)
+            self.assertIn("Circuit breaker open:", r2.error or "")
+            self.assertEqual(len(self.server.requests), 1)
 
     def test_cross_origin_redirect_strips_x_goog_api_key_header(self) -> None:
         server2 = _MockGeminiServer()

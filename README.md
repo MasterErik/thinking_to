@@ -92,7 +92,7 @@ plugins:
 
 ### Option C — Google Gemini API (Flash-Lite, no reasoning) (`translator_backend: "gemini"`)
 
-Google Gemini's native REST API (`:generateContent`) supports fast, low-cost Flash-Lite translation with thinking explicitly disabled (`thinkingBudget: 0` on `gemini-2.5-flash-lite`, or `thinkingLevel: "MINIMAL"` on `gemini-3.1-flash-lite`).
+Google Gemini's native REST API (`:generateContent`) supports fast, low-cost Flash-Lite translation with thinking minimized/disabled (`thinkingLevel: "MINIMAL"` on `gemini-3.1-flash-lite` and `-latest` aliases, or `thinkingBudget: 0` on `gemini-2.5-flash-lite`).
 
 ```yaml
 display:
@@ -110,14 +110,14 @@ plugins:
         translator_backend: "gemini"
         api_key_env: "GEMINI_API_KEY" # required for gemini (resolved via agent.secret_scope; sent in x-goog-api-key header)
         target_language: "ru" # required (e.g. ru, et, fi, uk, de, pt-BR)
-        translator_model: "gemini-2.5-flash-lite" # default for gemini (also supports gemini-3.1-flash-lite)
+        translator_model: "gemini-3.1-flash-lite" # default for gemini (also supports gemini-flash-lite-latest, gemini-2.5-flash-lite)
         # translator_url is optional for gemini (defaults to https://generativelanguage.googleapis.com/v1beta)
         auto_detect_language: true
         adaptive_chunking: true
         max_concurrency: 2
 ```
 
-- **Zero-thinking defaults & generation handling:** `gemini-2.5-flash-lite` (default when `translator_backend: "gemini"` and `translator_model` is omitted) sends `thinkingConfig: {"thinkingBudget": 0}` for guaranteed 0 thinking tokens; `gemini-3.1-flash-lite` (and 3.x/4.x models) sends `thinkingConfig: {"thinkingLevel": "MINIMAL"}`; older models (`gemini-2.0-*`, `gemini-1.5-*`) omit `thinkingConfig`. If a model (e.g. `gemini-2.5-pro`) rejects `thinkingConfig` with HTTP `400`, `thinking-to` automatically strips it, retries once, and caches the override per `(endpoint, model)`.
+- **Zero-thinking defaults & generation handling:** `gemini-3.1-flash-lite` (default when `translator_backend: "gemini"` and `translator_model` is omitted), other 3.x/4.x models, and `-latest` aliases (e.g. `gemini-flash-lite-latest`) send `thinkingConfig: {"thinkingLevel": "MINIMAL"}`; `gemini-2.5-*` models (when explicitly configured) send `thinkingConfig: {"thinkingBudget": 0}`; older models (`gemini-2.0-*`, `gemini-1.5-*`) omit `thinkingConfig`. If a model (e.g. `gemini-2.5-pro`) rejects `thinkingConfig` with HTTP `400`, `thinking-to` automatically strips it, retries once, and caches the override per `(endpoint, model)`.
 - **Security & resilience:** authenticates strictly via the `x-goog-api-key` HTTP header (never `?key=` in URLs; stripped on cross-origin `307`/`308` redirects and scrubbed from error strings), skips any `thought: true` response parts, retries once on `MAX_TOKENS` / thinking-token starvation, and fails open without tripping the circuit breaker on `promptFeedback.blockReason`, safety `finishReason`, or HTTP `400`.
 - **OpenAI-compatibility endpoint:** if you prefer using Gemini via `translator_backend: "openai"` (`translator_url: "https://generativelanguage.googleapis.com/v1beta/openai"`), `thinking-to` automatically omits top-level `"reasoning"` on `generativelanguage.googleapis.com` and downgrades `reasoning_effort` (`"none"` → `"minimal"` → `"low"`) on Gemini 3.x models.
 
@@ -126,8 +126,8 @@ plugins:
 - Native CLI `show_reasoning` is checked dynamically (`display.platforms.cli.show_reasoning` → `display.show_reasoning` → default `true`). All hooks/tools remain registered for clean validation, but remain no-ops while `show_reasoning` is `true` and activate automatically once disabled.
 - There is no fallback to `auxiliary.*` and no default language. If `api_key_env` is configured but resolves empty, a warning is logged and shown in `/thinking-to status`.
 - Translated chunks (as well as non-blank skipped chunks for `en` or pure fenced code blocks, and fail-open fallback chunks) are delivered in full inside a per-stream `[thinking]` block to the exact bound session via `ctx.post_message`. In classic `hermes-cli`, notices are displayed at turn end (after the reply); on Desktop/Ink TUI they appear directly in that session.
-- All three backends (`openai`, `deepl`, `gemini`) share a hardened thread-local HTTP/1.1 keep-alive transport (`thinking_to/http_transport.py`) with automatic stale-socket retry, proxy support, safe `307`/`308` redirect handling, bounded response size, and a thread-safe circuit breaker (reported in `/thinking-to status`).
-- Translator failures/fallbacks are logged via `logger.warning` so HTTP errors (e.g. Groq `429`, Gemini `403`/`429`, or DeepL `456`) are visible in `errors.log`.
+- All three backends (`openai`, `deepl`, `gemini`) share a hardened thread-local HTTP/1.1 keep-alive transport (`thinking_to/http_transport.py`) with automatic stale-socket retry, proxy support, safe `307`/`308` redirect handling, bounded response size, and a thread-safe circuit breaker (tripping immediately with a 120 s cooldown on HTTP `402` Payment Required and DeepL HTTP `456`, reported in `/thinking-to status`).
+- Translator failures/fallbacks are logged via `logger.warning` so HTTP errors (e.g. Groq `429`, Gemini `402`/`403`/`429`, or DeepL `456`) are visible in `errors.log`.
 - For `openai`, `reasoning_effort: "none"` is sent by default and automatically downgraded/stripped if the endpoint rejects it with HTTP `400`/`422` (cached per endpoint/model); paths ending in `/chat/completions` are kept as-is, versioned paths (`/v2`, `/v1beta/openai`, `/api/paas/v4`, etc.) get `/chat/completions` appended, and empty/`/` paths get `/v1/chat/completions`.
 
 ## Commands

@@ -2103,7 +2103,7 @@ class TestReasoningPipelineGemini(unittest.TestCase):
                 _make_settings(
                     translator_backend="gemini",
                     translator_url=self.server.v1beta_url,
-                    translator_model="gemini-2.5-flash-lite",
+                    translator_model="gemini-3.1-flash-lite",
                     api_key="AIzaPipelineKey",
                     target_language="ru",
                     buffer_min_chars=20,
@@ -2130,17 +2130,17 @@ class TestReasoningPipelineGemini(unittest.TestCase):
                 req = self.server.requests[0]
                 self.assertEqual(
                     req["path"],
-                    "/v1beta/models/gemini-2.5-flash-lite:generateContent",
+                    "/v1beta/models/gemini-3.1-flash-lite:generateContent",
                 )
                 self.assertEqual(
                     req["headers"]["x-goog-api-key"], "AIzaPipelineKey"
                 )
                 self.assertEqual(
                     req["body"]["generationConfig"]["thinkingConfig"],
-                    {"thinkingBudget": 0},
+                    {"thinkingLevel": "MINIMAL"},
                 )
                 self.assertEqual(len(delivered), 1)
-                self.assertEqual(delivered[0].model, "gemini-2.5-flash-lite")
+                self.assertEqual(delivered[0].model, "gemini-3.1-flash-lite")
                 self.assertTrue(delivered[0].text.startswith("[GEM] "))
 
                 # Non-transport setting update reuses GeminiTranslator
@@ -2149,11 +2149,11 @@ class TestReasoningPipelineGemini(unittest.TestCase):
                 self.assertEqual(tr_initial.config.target_language, "uk")
 
                 # Changing translator_model rebuilds GeminiTranslator with new model
-                pipeline.update_settings(translator_model="gemini-3.1-flash-lite")
-                tr_31 = pipeline._get_config().translator
-                self.assertIsInstance(tr_31, GeminiTranslator)
-                self.assertIsNot(tr_31, tr_initial)
-                self.assertEqual(tr_31.config.model, "gemini-3.1-flash-lite")
+                pipeline.update_settings(translator_model="gemini-2.5-flash-lite")
+                tr_25 = pipeline._get_config().translator
+                self.assertIsInstance(tr_25, GeminiTranslator)
+                self.assertIsNot(tr_25, tr_initial)
+                self.assertEqual(tr_25.config.model, "gemini-2.5-flash-lite")
 
                 # Skipped English chunk records gemini model label
                 pipeline.set_session_language("s-en", "en")
@@ -2166,7 +2166,7 @@ class TestReasoningPipelineGemini(unittest.TestCase):
                 en_rows = store.get_last(1, session_id="s-en")
                 self.assertEqual(len(en_rows), 1)
                 self.assertTrue(en_rows[0].skipped)
-                self.assertEqual(en_rows[0].model, "gemini-3.1-flash-lite")
+                self.assertEqual(en_rows[0].model, "gemini-2.5-flash-lite")
 
                 # Switching backend to openai and deepl rebuilds cleanly
                 pipeline.update_settings(translator_backend="openai")

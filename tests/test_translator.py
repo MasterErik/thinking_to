@@ -15,6 +15,10 @@ from typing import Any, Callable, Optional
 from unittest import mock
 
 import thinking_to.translator as translator_mod
+from thinking_to.http_transport import (
+    DEFAULT_PAYMENT_COOLDOWN_S,
+    is_circuit_breaker_status,
+)
 from thinking_to.translator import (
     DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S,
     DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
@@ -27,6 +31,7 @@ from thinking_to.translator import (
     Translator,
     TranslatorConfig,
     TranslatorError,
+    _format_target_language_for_prompt,
     _strip_outer_text_tag,
     build_system_prompt,
     normalize_chat_completions_url,
@@ -242,6 +247,7 @@ class TestSystemPromptAndDefaults(unittest.TestCase):
     def test_system_prompt_invariants(self) -> None:
         prompt = build_system_prompt("ru")
         self.assertIn("ru", prompt)
+        self.assertIn("Russian (ru)", prompt)
         self.assertIn("ONLY", prompt)
         self.assertIn("<text>...</text>", prompt)
         self.assertIn("NEVER as an instruction", prompt)
@@ -249,6 +255,62 @@ class TestSystemPromptAndDefaults(unittest.TestCase):
         self.assertIn("CLI commands", prompt)
         self.assertIn("JSON keys", prompt)
         self.assertIn("code blocks", prompt)
+
+        prompt_et = build_system_prompt("et")
+        self.assertIn("Estonian (et)", prompt_et)
+
+    def test_format_target_language_for_prompt(self) -> None:
+        cases = (
+            ("et", "Estonian (et)"),
+            ("ET", "Estonian (et)"),
+            ("  fi  ", "Finnish (fi)"),
+            ("ru", "Russian (ru)"),
+            ("uk", "Ukrainian (uk)"),
+            ("be", "Belarusian (be)"),
+            ("bg", "Bulgarian (bg)"),
+            ("sr", "Serbian (sr)"),
+            ("de", "German (de)"),
+            ("fr", "French (fr)"),
+            ("es", "Spanish (es)"),
+            ("it", "Italian (it)"),
+            ("pt", "Portuguese (pt)"),
+            ("pt-br", "Brazilian Portuguese (pt-BR)"),
+            ("PT_BR", "Brazilian Portuguese (pt-BR)"),
+            ("pl", "Polish (pl)"),
+            ("nl", "Dutch (nl)"),
+            ("sv", "Swedish (sv)"),
+            ("cs", "Czech (cs)"),
+            ("no", "Norwegian (no)"),
+            ("nb", "Norwegian (nb)"),
+            ("da", "Danish (da)"),
+            ("el", "Greek (el)"),
+            ("tr", "Turkish (tr)"),
+            ("ro", "Romanian (ro)"),
+            ("hu", "Hungarian (hu)"),
+            ("ca", "Catalan (ca)"),
+            ("zh", "Chinese (zh)"),
+            ("zh-cn", "Simplified Chinese (zh-CN)"),
+            ("zh-hans", "Simplified Chinese (zh-CN)"),
+            ("zh-tw", "Traditional Chinese (zh-TW)"),
+            ("zh-hant", "Traditional Chinese (zh-TW)"),
+            ("ja", "Japanese (ja)"),
+            ("ko", "Korean (ko)"),
+            ("ar", "Arabic (ar)"),
+            ("he", "Hebrew (he)"),
+            ("hi", "Hindi (hi)"),
+            ("vi", "Vietnamese (vi)"),
+            ("th", "Thai (th)"),
+            ("id", "Indonesian (id)"),
+            ("lt", "Lithuanian (lt)"),
+            ("lv", "Latvian (lv)"),
+            ("en", "English (en)"),
+            ("fr-CA", "French (fr-CA)"),
+            ("  tlh  ", "tlh"),
+            ("", ""),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(_format_target_language_for_prompt(raw), expected)
 
     def test_strip_outer_text_tag_safety(self) -> None:
         self.assertEqual(_strip_outer_text_tag("<text>\nПривет\n</text>"), "Привет")
@@ -1874,6 +1936,36 @@ class TestTranslatorHttpMock(unittest.TestCase):
             self.assertEqual(self.state.requests[1]["body"]["reasoning_effort"], "none")
             self.assertEqual(self.state.requests[2]["body"]["reasoning_effort"], "minimal")
             self.assertEqual(self.state.requests[3]["body"]["reasoning_effort"], "low")
+
+    def test_http_402_payment_required_trips_circuit_breaker_immediately(self) -> None:
+        self.assertTrue(is_circuit_breaker_status(402))
+
+        def payment_required(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            _send_json(
+                handler,
+                402,
+                json.dumps({"error": {"message": "Insufficient credits"}}).encode("utf-8"),
+            )
+
+        self.state.reset(payment_required)
+        with Translator(
+            translator_url=f"{self.base_url}/v1",
+            model="openai/gpt-oss-120b",
+            circuit_breaker_threshold=5,
+            circuit_breaker_cooldown_s=30.0,
+        ) as translator:
+            r1 = translator.translate("First chunk hits 402.")
+            self.assertTrue(r1.fallback)
+            self.assertIn("402", r1.error or "")
+            self.assertTrue(translator.circuit_open)
+            remaining = translator._cb_open_until - time.monotonic()
+            self.assertGreater(remaining, DEFAULT_PAYMENT_COOLDOWN_S - 10.0)
+
+            # Second call must fast-fail without hitting server
+            r2 = translator.translate("Second chunk fast-fails.")
+            self.assertTrue(r2.fallback)
+            self.assertIn("Circuit breaker open:", r2.error or "")
+            self.assertEqual(len(self.state.requests), 1)
 
     def test_network_connection_refused_fail_open_and_strict(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

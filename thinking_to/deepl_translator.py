@@ -31,6 +31,7 @@ from thinking_to.http_transport import (
     DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S,
     DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
     DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_PAYMENT_COOLDOWN_S,
     CircuitBreaker,
     KeepAliveHttpClient,
     format_error_detail,
@@ -452,7 +453,12 @@ class DeepLTranslator:
                 if detail:
                     msg = f"{msg}: {detail}"
                 msg = _scrub_secret(msg, api_key)
-                if is_circuit_breaker_status(resp.status):
+                if resp.status == 402:
+                    self._circuit_breaker.trip_immediately(
+                        msg, cooldown_s=DEFAULT_PAYMENT_COOLDOWN_S
+                    )
+                    probe_settled = True
+                elif is_circuit_breaker_status(resp.status):
                     self._circuit_breaker.record_failure(msg, is_probe=is_probe)
                     probe_settled = True
                 raise TranslatorError(msg, status_code=resp.status)
