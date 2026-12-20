@@ -42,6 +42,12 @@ class TestLanguageNormalization(unittest.TestCase):
             "deutsch": "de",
             "français": "fr",
             "español": "es",
+            "estonian": "et",
+            "eesti": "et",
+            "эстонский": "et",
+            "finnish": "fi",
+            "suomi": "fi",
+            "финский": "fi",
             "中文": "zh",
             "日本語": "ja",
             "한국어": "ko",
@@ -60,6 +66,12 @@ class TestLanguageNormalization(unittest.TestCase):
             ("Български", "bg"),
             ("Српски", "sr"),
             ("Deutsch", "de"),
+            ("Estonian", "et"),
+            ("Eesti", "et"),
+            ("Эстонский", "et"),
+            ("Finnish", "fi"),
+            ("Suomi", "fi"),
+            ("Финский", "fi"),
             ("pt_BR", "pt-br"),
             ("zh-Hans", "zh-hans"),
             ("日本語", "ja"),
@@ -146,6 +158,7 @@ class TestDetectUserLanguage(unittest.TestCase):
             f"{bt}def explain_how_the_parser_works(value): return value{bt}",
             f"{bt * 3}python\ndef foo(x):\n    return x + 1\n{bt * 3}\nfix",
             "fix bug",
+            "tests fail, see error",
             "Ок",
             "Да",
             "Тест",
@@ -263,6 +276,7 @@ class TestDetectUserLanguage(unittest.TestCase):
         cases = [
             ("Please explain how this function works and check the tests.", "en"),
             ("What is the difference between these two views?", "en"),
+            ("Please see why this function fails.", "en"),
             ("Bitte erkläre mir, wie diese Funktion funktioniert.", "de"),
             ("Bonjour, peux-tu expliquer comment cette fonction fonctionne ?", "fr"),
             ("Hola, por favor explica cómo funciona este archivo y revisa el código.", "es"),
@@ -277,6 +291,101 @@ class TestDetectUserLanguage(unittest.TestCase):
                 expected,
                 f"Expected {expected!r} for {msg!r}",
             )
+
+    def test_estonian_detection(self) -> None:
+        bt = chr(96)
+        cases = (
+            # Exact user test phrase
+            "2+2 arutluskäigu kontrollimine",
+            # Prompts with õ
+            "Palun tõlgi see tekst ja kontrolli põhjust.",
+            "Kas kõik testid on õige tulemusega või mitte?",
+            "Tööriistade võrdlemine",
+            "Käivitamise põhimõte",
+            # General Estonian prompts (with and without diacritics)
+            "Tere, kuidas see funktsioon töötab ja miks see viga tekib?",
+            "Palun selgita, kuidas kood toimib ja paranda see viga failis.",
+            "Kontrolli faili ja näita, mida peab muutma.",
+            "Paranda koodi ja lisa uus test.",
+            f"Aitäh! Palun vaata {bt}parser.py{bt} ja selgita seda funktsiooni.",
+        )
+        for msg in cases:
+            self.assertEqual(detect_user_language(msg), "et", f"Failed on {msg!r}")
+
+    def test_finnish_detection(self) -> None:
+        bt = chr(96)
+        cases = (
+            # Prompts with ä/ö
+            "Moi, voitko selittää miten tämä funktio toimii ja tarkistaa virheet?",
+            "Kiitos, näytä myös mitä tiedostossa pitää muuttaa.",
+            "Lisää uusi testi tai poista vanha koodi.",
+            "Miksi päättelyketju ei toimi täällä oikein?",
+            # Prompts without ä/ö
+            "Korjaa virhe tiedostossa ja suorita testit.",
+            "Miten funktio toimii kun tiedosto on tyhja?",
+            "Kerro miksi tiedosto ei toimi.",
+            f"Hei, voitko korjata {bt}app.py{bt} ja kirjoittaa testin?",
+        )
+        for msg in cases:
+            self.assertEqual(detect_user_language(msg), "fi", f"Failed on {msg!r}")
+
+    def test_disambiguation_et_fi_de_pt(self) -> None:
+        # Estonian vs Finnish (including near-cognate prompts)
+        et_vs_fi = [
+            ("Selgita koodi", "et"),
+            ("Selitä koodi", "fi"),
+            ("Paranda koodi", "et"),
+            ("Korjaa koodi", "fi"),
+            ("Kontrolli faili", "et"),
+            ("Tarkista tiedosto", "fi"),
+            ("Miks see ei toimi?", "et"),
+            ("Miksi tämä ei toimi?", "fi"),
+            ("Funktsioon ei toimi", "et"),
+            ("Funktio ei toimi", "fi"),
+            ("Palun näita erinevust nende vahel.", "et"),
+            ("Voitko näyttää eron näiden välillä?", "fi"),
+        ]
+        for msg, expected in et_vs_fi:
+            self.assertEqual(
+                detect_user_language(msg),
+                expected,
+                f"Expected {expected!r} for {msg!r}",
+            )
+
+        # Truly shared et/fi phrase remains ambiguous (None)
+        self.assertIsNone(detect_user_language("Ei toimi koodi"))
+
+        # German vs Estonian / Finnish (shared ä/ö/ü)
+        de_cases = (
+            "Bitte prüfe das",
+            "Erkläre diesen Code",
+            "Bitte erkläre mir, wie diese Funktion funktioniert.",
+            "Kannst du mir über diesen Fehler helfen?",
+        )
+        for msg in de_cases:
+            self.assertEqual(detect_user_language(msg), "de", f"Failed on {msg!r}")
+
+        # Common short German phrase with "Ja" + umlaut must not be misclassified as et/fi
+        self.assertNotEqual(detect_user_language("Ja, natürlich"), "et")
+        self.assertNotEqual(detect_user_language("Ja, natürlich"), "fi")
+
+        # Portuguese vs Estonian (shared õ)
+        pt_cases = (
+            "Verifique informações sobre isso.",
+            "Não pode alterar essas informações sem ajuda.",
+            "Olá, por favor explica como esta função funciona e verifique o código.",
+        )
+        for msg in pt_cases:
+            self.assertEqual(detect_user_language(msg), "pt", f"Failed on {msg!r}")
+
+        # Estonian with õ must not be misclassified as Portuguese
+        et_tilde_cases = (
+            "Palun tõlgi see lause.",
+            "Kontrolli sõna või paranda viga.",
+            "Mis on selle vea põhjus?",
+        )
+        for msg in et_tilde_cases:
+            self.assertEqual(detect_user_language(msg), "et", f"Failed on {msg!r}")
 
     def test_prose_detected_when_code_and_paths_present(self) -> None:
         bt = chr(96)

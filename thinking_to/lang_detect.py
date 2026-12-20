@@ -62,8 +62,12 @@ LANGUAGE_ALIASES: dict[str, str] = {
     "czech": "cs",
     "čeština": "cs",
     "cestina": "cs",
+    "estonian": "et",
+    "eesti": "et",
+    "эстонский": "et",
     "finnish": "fi",
     "suomi": "fi",
+    "финский": "fi",
     "norwegian": "no",
     "norsk": "no",
     "danish": "da",
@@ -225,6 +229,55 @@ _LATIN_STOPWORDS: dict[str, frozenset[str]] = {
         "kun", "kunt", "leg", "uit", "controleer", "alsjeblieft", "bedankt",
         "naar", "over", "onder", "tussen", "bestand", "functie", "werkt",
     }),
+    "et": frozenset({
+        "kui", "kas", "mis", "see", "seda", "selle", "sellest", "selles",
+        "sellele", "sellel", "neid", "nende", "palun", "aitäh", "tere",
+        "miks", "kuidas", "kus", "selgita", "selgitada", "selgitus",
+        "kontrolli", "kontrollida", "kontrollimine", "paranda", "parandada",
+        "parandus", "viga", "vea", "vead", "veateade", "faili", "failis",
+        "failid", "failist", "funktsioon", "funktsiooni", "funktsioonid",
+        "töötab", "tööta", "toimib", "toimi", "vahel", "pärast", "enne",
+        "või", "aga", "ning", "siis", "väga", "saab", "saad", "saaks",
+        "peab", "pead", "peaks", "näita", "näidata", "lisa", "lisada",
+        "kustuta", "kustutada", "muuda", "muuta", "arutluskäik",
+        "arutluskäigu", "arutluskäiku", "arutluskäigud", "ei", "kood",
+        "koodi", "koodis", "koodist", "mida", "mille", "midagi", "kõik",
+        "kõiki", "tõlgi", "tõlkida", "tõlge", "õige", "põhjus", "mõtle",
+        "võib", "võid", "võiks", "nüüd", "küsimus", "ütle", "käivita",
+        "lõpeta", "näide", "näiteks", "räägi", "läbi", "siin", "oleks",
+        "olid", "vaja", "vajalik", "aita", "aidata", "kirjuta", "kirjutada",
+        "vaata", "leia", "otsi", "salvesta", "uuenda", "arvuta", "lahenda",
+        "lahendus", "erinevus", "muudatus", "muudatused", "tulemus", "teha",
+        "kelle", "milline", "millised", "millal", "kuhu", "ainult", "juba",
+        "alati", "rohkem", "vähem", "palju", "jaoks", "peale", "proovi",
+        "vastus", "kasuta", "kasutada", "eesti", "keeles", "uus", "uue",
+        "vana", "lihtne", "kiire", "tahan", "tahaks",
+    }),
+    "fi": frozenset({
+        "kun", "jos", "mitä", "mikä", "tämä", "tätä", "tämän", "tässä",
+        "tästä", "nämä", "näitä", "kiitos", "moi", "hei", "miksi", "miten",
+        "selitä", "selittää", "selitys", "tarkista", "tarkistaa",
+        "tarkistus", "tarkistaminen", "korjaa", "korjata", "virhe",
+        "virheen", "virhettä", "virheet", "tiedosto", "tiedoston",
+        "tiedostoa", "tiedostossa", "tiedostot", "funktio", "funktion",
+        "funktiota", "toimii", "toimi", "välillä", "jälkeen", "ennen",
+        "myös", "tai", "mutta", "että", "sekä", "sitten", "hyvin", "voi",
+        "voit", "voiko", "voisitko", "voitko", "pitää", "täytyy", "näytä",
+        "näyttää", "lisää", "lisätä", "poista", "poistaa", "muuta",
+        "muuttaa", "auta", "auttaa", "kuinka", "ei", "koodi", "koodia",
+        "koodissa", "koodin", "kerro", "kirjoita", "kirjoittaa", "etsi",
+        "löydä", "tehdä", "käytä", "käyttää", "käännä", "kääntää",
+        "käännös", "suomi", "suomeksi", "ongelma", "ratkaise", "ratkaisu",
+        "vastaus", "kysymys", "esimerkki", "muutos", "muutokset", "tulos",
+        "syy", "oikein", "väärin", "uusi", "vanha", "parempi", "helppo",
+        "nopea", "täällä", "siellä", "ilman", "kanssa", "varten", "mukaan",
+        "kautta", "missä", "mihin", "mistä", "milloin", "kuka", "kenen",
+        "joka", "jotka", "jossa", "jonka", "jotain", "kaikki", "paljon",
+        "enemmän", "vähemmän", "aina", "nyt", "vielä", "eikä", "olisi",
+        "ovat", "haluan", "haluaisin", "tarvitsen", "tarvitsee", "tallenna",
+        "suorita", "päivitä", "katso", "kokeile", "päättely",
+        "päättelyketju",
+    }),
 }
 
 _LATIN_DIACRITICS: dict[str, frozenset[str]] = {
@@ -233,6 +286,8 @@ _LATIN_DIACRITICS: dict[str, frozenset[str]] = {
     "es": frozenset("ñ¿¡"),
     "pl": frozenset("łąęćńśźż"),
     "pt": frozenset("ãõç"),
+    "et": frozenset("äöüõ"),
+    "fi": frozenset("äö"),
 }
 
 
@@ -466,6 +521,11 @@ def detect_user_language(text: str) -> Optional[str]:
         if diacritics and any(ch in diacritics for ch in low_text):
             score += 1
         scores[lang] = score
+
+    # Estonian is uniquely identified among supported Latin languages when
+    # combining "õ" with "ä"/"ö"/"ü" (not used together in de, fi, or pt).
+    if "õ" in low_text and any(ch in low_text for ch in ("ä", "ö", "ü")):
+        scores["et"] += 1
 
     ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
     best_lang, best_score = ranked[0]
