@@ -32,10 +32,14 @@ config_schema:
     type: string
     default: ""
     description: "Required target language code for translated reasoning (e.g. ru, en, uk, de, pt-BR)."
+  translator_backend:
+    type: string
+    default: "openai"
+    description: "Translation backend: 'openai' (OpenAI-compatible LLM chat completions) or 'deepl' (DeepL API v2 Free/Pro)."
   translator_url:
     type: string
     default: ""
-    description: "Required OpenAI-compatible endpoint URL for the translator model (e.g. https://openrouter.ai/api/v1 or http://127.0.0.1:8080/v1)."
+    description: "Translator endpoint URL. Required for 'openai' (e.g. https://openrouter.ai/api/v1 or http://127.0.0.1:8080/v1); optional for 'deepl' (defaults to https://api-free.deepl.com/v2/translate for Free ':fx' keys or https://api.deepl.com/v2/translate for Pro keys)."
   translator_model:
     type: string
     default: "openai/gpt-oss-120b"
@@ -43,7 +47,7 @@ config_schema:
   api_key_env:
     type: string
     default: ""
-    description: "Name of the secret/env variable resolved via agent.secret_scope.get_secret (never store raw keys here)."
+    description: "Name of the secret/env variable resolved via agent.secret_scope.get_secret (required for 'deepl', e.g. DEEPL_API_KEY; never store raw keys here)."
   reasoning_effort:
     type: string
     default: "none"

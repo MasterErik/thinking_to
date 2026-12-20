@@ -17,17 +17,23 @@ from thinking_to.settings import (
     DEFAULT_ADAPTIVE_CHUNKING,
     DEFAULT_AUTO_DETECT_LANGUAGE,
     DEFAULT_BUFFER_MAX_CHARS,
+    DEFAULT_DEEPL_FREE_URL,
+    DEFAULT_DEEPL_PRO_URL,
     DEFAULT_DRAIN_ON_STREAM_END_MS,
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_TIMEOUT_S,
+    DEFAULT_TRANSLATOR_BACKEND,
     DEFAULT_TRANSLATOR_MODEL,
+    SUPPORTED_TRANSLATOR_BACKENDS,
     PluginSettings,
     format_show_reasoning_required_message,
     load_settings,
     resolve_cli_show_reasoning,
+    resolve_deepl_default_url,
     resolve_stream_reasoning_deltas,
     validate_language_code,
+    validate_translator_backend,
     validate_translator_url,
 )
 from thinking_to.store import (
@@ -57,13 +63,18 @@ class TestPluginSettings(unittest.TestCase):
         self.assertIsInstance(settings, PluginSettings)
         self.assertTrue(settings.enabled)
         self.assertEqual(settings.target_language, "")
+        self.assertEqual(settings.translator_backend, "openai")
+        self.assertEqual(DEFAULT_TRANSLATOR_BACKEND, "openai")
+        self.assertEqual(SUPPORTED_TRANSLATOR_BACKENDS, ("openai", "deepl"))
         self.assertFalse(hasattr(settings, "mode"))
         self.assertEqual(settings.translator_url, "")
+        self.assertEqual(settings.effective_translator_url, "")
         self.assertFalse(hasattr(settings, "provider_base_url"))
         self.assertFalse(hasattr(settings, "skip_if_target_script_ratio"))
         self.assertEqual(settings.translator_model, "openai/gpt-oss-120b")
         self.assertEqual(DEFAULT_TRANSLATOR_MODEL, "openai/gpt-oss-120b")
         self.assertNotIn("model", ctx.get_config_keys)
+        self.assertIn("translator_backend", ctx.get_config_keys)
         self.assertIn("translator_model", ctx.get_config_keys)
         self.assertIn("translator_url", ctx.get_config_keys)
         self.assertIn("target_language", ctx.get_config_keys)
@@ -275,6 +286,7 @@ class TestPluginSettings(unittest.TestCase):
         self.assertIn('version: "0.2.0"', manifest_text)
         self.assertIn("auto_detect_language:", manifest_text)
         self.assertIn("adaptive_chunking:", manifest_text)
+        self.assertIn("translator_backend:", manifest_text)
         self.assertIn("default: 600", manifest_text)
         self.assertIn("max_concurrency:", manifest_text)
         self.assertIn("drain_on_stream_end_ms:", manifest_text)
@@ -347,6 +359,226 @@ class TestPluginSettings(unittest.TestCase):
         # Whitespace-only api_key still triggers warning
         ws = PluginSettings(api_key_env="OPENROUTER_API_KEY", api_key="   ")
         self.assertIn("OPENROUTER_API_KEY", ws.api_key_missing_warning())
+
+        # DeepL backend warning clearly mentions DeepL and api_key_env
+        deepl_missing = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "deepl",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: default,
+        )
+        deepl_warn = deepl_missing.api_key_missing_warning()
+        self.assertTrue(deepl_warn)
+        self.assertIn("DEEPL_API_KEY", deepl_warn)
+        self.assertIn("DeepL", deepl_warn)
+
+        deepl_resolved = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "deepl",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda name, default=None: "key-123:fx" if name == "DEEPL_API_KEY" else default,
+        )
+        self.assertEqual(deepl_resolved.api_key_missing_warning(), "")
+
+    def test_translator_backend_validation_and_normalization(self) -> None:
+        self.assertIsNone(validate_translator_backend("openai"))
+        self.assertIsNone(validate_translator_backend("deepl"))
+        self.assertIsNone(validate_translator_backend("OpenAI"))
+        self.assertIsNone(validate_translator_backend("  DEEPL  "))
+        self.assertIsNotNone(validate_translator_backend(""))
+        self.assertIsNotNone(validate_translator_backend("   "))
+        self.assertIsNotNone(validate_translator_backend("google"))
+
+        # Empty/whitespace defaults to openai in load_settings
+        empty_backend = load_settings(_FakeCtx({"translator_backend": "   "}))
+        self.assertEqual(empty_backend.translator_backend, "openai")
+
+        # Case-insensitive normalization in load_settings
+        mixed_deepl = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "  DeepL ",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: "free-key:fx",
+        )
+        self.assertEqual(mixed_deepl.translator_backend, "deepl")
+        self.assertTrue(mixed_deepl.is_configured)
+
+        # Unsupported backend fails validation even when URL and language are valid
+        invalid_backend = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "LibreTranslate",
+                    "translator_url": "https://libre.example.com/translate",
+                    "target_language": "ru",
+                }
+            )
+        )
+        self.assertEqual(invalid_backend.translator_backend, "libretranslate")
+        self.assertFalse(invalid_backend.is_configured)
+        self.assertEqual(invalid_backend.missing_required_settings(), ())
+        self.assertTrue(
+            any("translator_backend" in err for err in invalid_backend.validation_errors())
+        )
+        self.assertIn("translator_backend", invalid_backend.missing_config_message())
+
+    def test_deepl_default_url_resolution_and_custom_override(self) -> None:
+        self.assertEqual(DEFAULT_DEEPL_FREE_URL, "https://api-free.deepl.com/v2/translate")
+        self.assertEqual(DEFAULT_DEEPL_PRO_URL, "https://api.deepl.com/v2/translate")
+
+        # Free key (:fx) or unset/whitespace key -> Free endpoint
+        self.assertEqual(resolve_deepl_default_url(""), DEFAULT_DEEPL_FREE_URL)
+        self.assertEqual(resolve_deepl_default_url("   "), DEFAULT_DEEPL_FREE_URL)
+        self.assertEqual(resolve_deepl_default_url("abc-123:fx"), DEFAULT_DEEPL_FREE_URL)
+        self.assertEqual(resolve_deepl_default_url("  abc-123:fx  "), DEFAULT_DEEPL_FREE_URL)
+
+        # Pro key (no :fx suffix) -> Pro endpoint
+        self.assertEqual(resolve_deepl_default_url("abc-123-pro"), DEFAULT_DEEPL_PRO_URL)
+        self.assertEqual(resolve_deepl_default_url("abc-123:fx2"), DEFAULT_DEEPL_PRO_URL)
+
+        # effective_translator_url on DeepL Free / Pro / unset key / custom override
+        free_settings = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "deepl",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: "free-token:fx",
+        )
+        self.assertEqual(free_settings.translator_url, "")
+        self.assertEqual(free_settings.effective_translator_url, DEFAULT_DEEPL_FREE_URL)
+
+        unset_key_settings = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "deepl",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: default,
+        )
+        self.assertEqual(unset_key_settings.effective_translator_url, DEFAULT_DEEPL_FREE_URL)
+
+        pro_settings = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "deepl",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: "pro-token-xyz",
+        )
+        self.assertEqual(pro_settings.effective_translator_url, DEFAULT_DEEPL_PRO_URL)
+
+        custom_settings = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "deepl",
+                    "translator_url": "http://127.0.0.1:9000/v2/translate",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: "pro-token-xyz",
+        )
+        self.assertTrue(custom_settings.is_configured)
+        self.assertEqual(
+            custom_settings.effective_translator_url,
+            "http://127.0.0.1:9000/v2/translate",
+        )
+
+        # OpenAI effective_translator_url returns trimmed URL or ""
+        openai_settings = PluginSettings(
+            translator_backend="openai",
+            translator_url="  https://openrouter.ai/api/v1  ",
+            target_language="ru",
+        )
+        self.assertEqual(
+            openai_settings.effective_translator_url,
+            "https://openrouter.ai/api/v1",
+        )
+
+    def test_deepl_required_settings_and_validation(self) -> None:
+        # Missing both target_language and api_key_env (translator_url is NOT required)
+        empty_deepl = load_settings(_FakeCtx({"translator_backend": "deepl"}))
+        self.assertFalse(empty_deepl.is_configured)
+        self.assertEqual(
+            empty_deepl.missing_required_settings(),
+            ("target_language", "api_key_env"),
+        )
+        msg = empty_deepl.missing_config_message()
+        self.assertIn("target_language", msg)
+        self.assertIn("api_key_env", msg)
+        self.assertNotIn("translator_url", msg)
+
+        # Missing api_key_env alone when api_key is empty
+        no_key_deepl = load_settings(
+            _FakeCtx({"translator_backend": "deepl", "target_language": "de"})
+        )
+        self.assertFalse(no_key_deepl.is_configured)
+        self.assertEqual(no_key_deepl.missing_required_settings(), ("api_key_env",))
+        self.assertTrue(
+            any("api_key_env" in err for err in no_key_deepl.validation_errors())
+        )
+
+        # Direct construction with api_key (no api_key_env) is accepted cleanly
+        direct_deepl = PluginSettings(
+            translator_backend="deepl",
+            target_language="ru",
+            api_key="k:fx",
+        )
+        self.assertTrue(direct_deepl.is_configured)
+        self.assertEqual(direct_deepl.missing_required_settings(), ())
+        self.assertEqual(direct_deepl.validation_errors(), ())
+        self.assertEqual(direct_deepl.effective_translator_url, DEFAULT_DEEPL_FREE_URL)
+
+        # Invalid custom translator_url on DeepL still fails validation
+        bad_url_deepl = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "deepl",
+                    "translator_url": "ftp://not-http.example/v2/translate",
+                    "target_language": "ru",
+                    "api_key_env": "DEEPL_API_KEY",
+                }
+            ),
+            secret_getter=lambda _name, default=None: "k:fx",
+        )
+        self.assertFalse(bad_url_deepl.is_configured)
+        self.assertEqual(bad_url_deepl.missing_required_settings(), ())
+        self.assertTrue(
+            any("translator_url" in err for err in bad_url_deepl.validation_errors())
+        )
+        self.assertIn("translator_url", bad_url_deepl.missing_config_message())
+
+        # OpenAI validation remains unchanged (api_key_env not required, translator_url required)
+        openai_ok = load_settings(
+            _FakeCtx(
+                {
+                    "translator_backend": "openai",
+                    "translator_url": "http://127.0.0.1:8080/v1",
+                    "target_language": "ru",
+                }
+            )
+        )
+        self.assertTrue(openai_ok.is_configured)
+        self.assertEqual(openai_ok.missing_required_settings(), ())
+        self.assertEqual(openai_ok.validation_errors(), ())
 
 
 class TestThoughtStore(unittest.TestCase):

@@ -14,6 +14,10 @@ from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlsplit
 
 DEFAULT_ENABLED = True
+DEFAULT_TRANSLATOR_BACKEND = "openai"
+SUPPORTED_TRANSLATOR_BACKENDS = ("openai", "deepl")
+DEFAULT_DEEPL_FREE_URL = "https://api-free.deepl.com/v2/translate"
+DEFAULT_DEEPL_PRO_URL = "https://api.deepl.com/v2/translate"
 DEFAULT_TRANSLATOR_MODEL = "openai/gpt-oss-120b"
 DEFAULT_BUFFER_MIN_CHARS = 120
 DEFAULT_BUFFER_MAX_CHARS = 600
@@ -33,6 +37,23 @@ MIN_DRAIN_ON_STREAM_END_MS = 0
 MAX_DRAIN_ON_STREAM_END_MS = 10000
 
 _LANGUAGE_CODE_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*$")
+
+
+def validate_translator_backend(backend: str) -> Optional[str]:
+    """Validate ``translator_backend``; return an error message or ``None`` if valid."""
+    raw = (backend or "").strip().lower()
+    if raw in SUPPORTED_TRANSLATOR_BACKENDS:
+        return None
+    supported = ", ".join(repr(item) for item in SUPPORTED_TRANSLATOR_BACKENDS)
+    return f"translator_backend must be one of {supported}, got {(backend or '').strip()!r}."
+
+
+def resolve_deepl_default_url(api_key: str) -> str:
+    """Return the default DeepL v2 translate endpoint for Free (``:fx``/unset) or Pro keys."""
+    key = (api_key or "").strip()
+    if not key or key.endswith(":fx"):
+        return DEFAULT_DEEPL_FREE_URL
+    return DEFAULT_DEEPL_PRO_URL
 
 
 def validate_translator_url(url: str) -> Optional[str]:
@@ -145,6 +166,7 @@ class PluginSettings:
 
     enabled: bool = DEFAULT_ENABLED
     target_language: str = ""
+    translator_backend: str = DEFAULT_TRANSLATOR_BACKEND
     translator_url: str = ""
     translator_model: str = DEFAULT_TRANSLATOR_MODEL
     api_key_env: str = ""
@@ -163,28 +185,72 @@ class PluginSettings:
     api_key: str = field(default="", repr=False)
 
     @property
+    def _normalized_backend(self) -> str:
+        return (self.translator_backend or "").strip().lower()
+
+    @property
+    def effective_translator_url(self) -> str:
+        """Return the active translator endpoint URL for the configured backend."""
+        raw_url = (self.translator_url or "").strip()
+        if raw_url:
+            return raw_url
+        if self._normalized_backend == "deepl":
+            return resolve_deepl_default_url(self.api_key)
+        return ""
+
+    @property
     def is_configured(self) -> bool:
-        """Return True when both ``translator_url`` and ``target_language`` are valid."""
-        return (
-            validate_translator_url(self.translator_url) is None
-            and validate_language_code(self.target_language) is None
-        )
+        """Return True when the active backend and required settings are valid."""
+        return not self.validation_errors()
 
     def missing_required_settings(self) -> tuple[str, ...]:
         """Return names of required settings that are currently missing/empty."""
         missing: list[str] = []
-        if not (self.translator_url or "").strip():
-            missing.append("translator_url")
-        if not (self.target_language or "").strip():
-            missing.append("target_language")
+        backend = self._normalized_backend
+        if backend == "openai":
+            if not (self.translator_url or "").strip():
+                missing.append("translator_url")
+            if not (self.target_language or "").strip():
+                missing.append("target_language")
+        elif backend == "deepl":
+            if not (self.target_language or "").strip():
+                missing.append("target_language")
+            if not (self.api_key_env or "").strip() and not (self.api_key or "").strip():
+                missing.append("api_key_env")
+        else:
+            if not (self.target_language or "").strip():
+                missing.append("target_language")
         return tuple(missing)
 
     def validation_errors(self) -> tuple[str, ...]:
-        """Return human-readable validation errors for URL and language settings."""
+        """Return human-readable validation errors for backend, URL, key, and language settings."""
         errors: list[str] = []
-        url_err = validate_translator_url(self.translator_url)
-        if url_err:
-            errors.append(url_err)
+        backend_err = validate_translator_backend(self.translator_backend)
+        if backend_err:
+            errors.append(backend_err)
+
+        backend = self._normalized_backend
+        if backend == "openai":
+            url_err = validate_translator_url(self.translator_url)
+            if url_err:
+                errors.append(url_err)
+        elif backend == "deepl":
+            if (self.translator_url or "").strip():
+                url_err = validate_translator_url(self.translator_url)
+                if url_err:
+                    errors.append(url_err)
+            if not (self.api_key_env or "").strip() and not (self.api_key or "").strip():
+                errors.append(
+                    "api_key_env is required for translator_backend='deepl'; set "
+                    "plugins.entries.thinking-to.settings.api_key_env in config.yaml "
+                    "(e.g. DEEPL_API_KEY)."
+                )
+        else:
+            if (self.translator_url or "").strip():
+                url_err = validate_translator_url(self.translator_url)
+                if url_err:
+                    errors.append(url_err)
+
         lang_err = validate_language_code(self.target_language)
         if lang_err:
             errors.append(lang_err)
@@ -198,6 +264,11 @@ class PluginSettings:
         """Return a warning when ``api_key_env`` is set but resolved empty, or ``""``."""
         env_name = (self.api_key_env or "").strip()
         if env_name and not (self.api_key or "").strip():
+            if self._normalized_backend == "deepl":
+                return (
+                    f"api_key_env is set to {env_name!r}, but no DeepL API key secret was resolved; "
+                    f"DeepL API requests require an Authorization header and will fail without it."
+                )
             return (
                 f"api_key_env is set to {env_name!r}, but no secret was resolved; "
                 f"translator requests will be sent without an Authorization header."
@@ -322,6 +393,9 @@ def load_settings(
     get_secret_fn = secret_getter or _default_get_secret
 
     raw_lang = _as_str(_raw_get("target_language"))
+    translator_backend = _as_str(
+        _raw_get("translator_backend"), DEFAULT_TRANSLATOR_BACKEND
+    ).lower()
     translator_url = _as_str(_raw_get("translator_url"))
     translator_model = _as_str(_raw_get("translator_model"), DEFAULT_TRANSLATOR_MODEL)
     api_key_env = _as_str(_raw_get("api_key_env"))
@@ -355,6 +429,7 @@ def load_settings(
     return PluginSettings(
         enabled=_as_bool(_raw_get("enabled"), DEFAULT_ENABLED),
         target_language=raw_lang,
+        translator_backend=translator_backend,
         translator_url=translator_url,
         translator_model=translator_model,
         api_key_env=api_key_env,
@@ -397,6 +472,8 @@ __all__ = [
     "DEFAULT_AUTO_DETECT_LANGUAGE",
     "DEFAULT_BUFFER_MAX_CHARS",
     "DEFAULT_BUFFER_MIN_CHARS",
+    "DEFAULT_DEEPL_FREE_URL",
+    "DEFAULT_DEEPL_PRO_URL",
     "DEFAULT_DRAIN_ON_STREAM_END_MS",
     "DEFAULT_ENABLED",
     "DEFAULT_FLUSH_IDLE_MS",
@@ -405,6 +482,7 @@ __all__ = [
     "DEFAULT_PRESERVE_ORIGINAL_ON_ERROR",
     "DEFAULT_REASONING_EFFORT",
     "DEFAULT_TIMEOUT_S",
+    "DEFAULT_TRANSLATOR_BACKEND",
     "DEFAULT_TRANSLATOR_MODEL",
     "DEFAULT_WRITE_LIVE_LOG",
     "MAX_DRAIN_ON_STREAM_END_MS",
@@ -412,12 +490,15 @@ __all__ = [
     "MIN_DRAIN_ON_STREAM_END_MS",
     "MIN_MAX_CONCURRENCY",
     "PluginSettings",
+    "SUPPORTED_TRANSLATOR_BACKENDS",
     "format_missing_config_message",
     "format_show_reasoning_required_message",
     "get_hermes_home_key",
     "load_settings",
     "resolve_cli_show_reasoning",
+    "resolve_deepl_default_url",
     "resolve_stream_reasoning_deltas",
     "validate_language_code",
+    "validate_translator_backend",
     "validate_translator_url",
 ]
