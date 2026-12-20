@@ -11,13 +11,19 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import thinking_to
 from thinking_to.settings import (
-    DEFAULT_MODE,
+    DEFAULT_AUTO_DETECT_LANGUAGE,
+    DEFAULT_DRAIN_ON_STREAM_END_MS,
+    DEFAULT_MAX_CONCURRENCY,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_TIMEOUT_S,
     DEFAULT_TRANSLATOR_MODEL,
     PluginSettings,
+    format_show_reasoning_required_message,
     load_settings,
+    resolve_cli_show_reasoning,
+    resolve_stream_reasoning_deltas,
     validate_language_code,
     validate_translator_url,
 )
@@ -27,6 +33,7 @@ from thinking_to.store import (
     LIVE_LOG_FILENAME,
     ThoughtRecord,
     ThoughtStore,
+    _ROTATION_WARN_INTERVAL_S,
 )
 
 
@@ -41,14 +48,13 @@ class _FakeCtx:
 
 
 class TestPluginSettings(unittest.TestCase):
-    def test_defaults_and_missing_translator_url_validation(self) -> None:
+    def test_defaults_and_required_settings_validation(self) -> None:
         ctx = _FakeCtx({})
         settings = load_settings(ctx, hermes_config={})
         self.assertIsInstance(settings, PluginSettings)
         self.assertTrue(settings.enabled)
-        self.assertEqual(settings.target_language, "ru")
-        self.assertEqual(settings.mode, "observer")
-        self.assertEqual(DEFAULT_MODE, "observer")
+        self.assertEqual(settings.target_language, "")
+        self.assertFalse(hasattr(settings, "mode"))
         self.assertEqual(settings.translator_url, "")
         self.assertFalse(hasattr(settings, "provider_base_url"))
         self.assertFalse(hasattr(settings, "skip_if_target_script_ratio"))
@@ -57,6 +63,7 @@ class TestPluginSettings(unittest.TestCase):
         self.assertNotIn("model", ctx.get_config_keys)
         self.assertIn("translator_model", ctx.get_config_keys)
         self.assertIn("translator_url", ctx.get_config_keys)
+        self.assertIn("target_language", ctx.get_config_keys)
         self.assertEqual(settings.api_key_env, "")
         self.assertEqual(settings.buffer_min_chars, 120)
         self.assertEqual(settings.buffer_max_chars, 450)
@@ -68,19 +75,50 @@ class TestPluginSettings(unittest.TestCase):
         self.assertFalse(settings.write_live_log)
         self.assertEqual(settings.reasoning_effort, "none")
         self.assertEqual(DEFAULT_REASONING_EFFORT, "none")
+        self.assertTrue(settings.auto_detect_language)
+        self.assertTrue(DEFAULT_AUTO_DETECT_LANGUAGE)
+        self.assertEqual(settings.max_concurrency, 2)
+        self.assertEqual(DEFAULT_MAX_CONCURRENCY, 2)
+        self.assertEqual(settings.drain_on_stream_end_ms, 0)
+        self.assertEqual(DEFAULT_DRAIN_ON_STREAM_END_MS, 0)
         self.assertEqual(settings.api_key, "")
+        self.assertEqual(settings.api_key_missing_warning(), "")
 
-        # Required translator_url validation helpers
+        # Required translator_url and target_language validation helpers
         self.assertFalse(settings.is_configured)
-        self.assertEqual(settings.missing_required_settings(), ("translator_url",))
-        self.assertIn("translator_url", settings.missing_config_message())
+        self.assertEqual(
+            settings.missing_required_settings(),
+            ("translator_url", "target_language"),
+        )
+        msg = settings.missing_config_message()
+        self.assertIn("translator_url", msg)
+        self.assertIn("target_language", msg)
+
+        # Missing target_language alone still marks plugin unconfigured
+        only_url = load_settings(
+            _FakeCtx({"translator_url": "https://openrouter.ai/api/v1"})
+        )
+        self.assertFalse(only_url.is_configured)
+        self.assertEqual(only_url.missing_required_settings(), ("target_language",))
+        self.assertIn("target_language", only_url.missing_config_message())
+
+        # Invalid target_language fails is_configured even when non-empty
+        bad_lang = load_settings(
+            _FakeCtx(
+                {
+                    "translator_url": "https://openrouter.ai/api/v1",
+                    "target_language": "invalid lang!",
+                }
+            )
+        )
+        self.assertFalse(bad_lang.is_configured)
+        self.assertIn("target_language", bad_lang.missing_config_message())
 
     def test_ctx_get_config_overrides(self) -> None:
         ctx = _FakeCtx(
             {
                 "enabled": False,
                 "target_language": "uk",
-                "mode": "observer",
                 "translator_url": "https://openrouter.ai/api/v1",
                 "translator_model": "deepseek/deepseek-chat",
                 "api_key_env": "OPENROUTER_API_KEY",
@@ -92,6 +130,9 @@ class TestPluginSettings(unittest.TestCase):
                 "keep_history_count": 25,
                 "write_live_log": True,
                 "reasoning_effort": "low",
+                "auto_detect_language": False,
+                "max_concurrency": 4,
+                "drain_on_stream_end_ms": 2500,
             }
         )
         secrets = {"OPENROUTER_API_KEY": "sk-secret-from-scope"}
@@ -105,9 +146,9 @@ class TestPluginSettings(unittest.TestCase):
         self.assertTrue(settings.is_configured)
         self.assertEqual(settings.missing_required_settings(), ())
         self.assertEqual(settings.missing_config_message(), "")
+        self.assertEqual(settings.api_key_missing_warning(), "")
         self.assertFalse(settings.enabled)
         self.assertEqual(settings.target_language, "uk")
-        self.assertEqual(settings.mode, "observer")
         self.assertEqual(settings.translator_url, "https://openrouter.ai/api/v1")
         self.assertEqual(settings.translator_model, "deepseek/deepseek-chat")
         self.assertEqual(settings.api_key_env, "OPENROUTER_API_KEY")
@@ -121,6 +162,9 @@ class TestPluginSettings(unittest.TestCase):
         self.assertEqual(settings.keep_history_count, 25)
         self.assertTrue(settings.write_live_log)
         self.assertEqual(settings.reasoning_effort, "low")
+        self.assertFalse(settings.auto_detect_language)
+        self.assertEqual(settings.max_concurrency, 4)
+        self.assertEqual(settings.drain_on_stream_end_ms, 2500)
 
     def test_no_auxiliary_fallback_and_no_plaintext_api_key(self) -> None:
         hermes_cfg = {
@@ -167,19 +211,127 @@ class TestPluginSettings(unittest.TestCase):
         self.assertIsNone(validate_language_code("ru"))
         self.assertIsNone(validate_language_code("pt-BR"))
 
-    def test_invalid_mode_and_buffer_bounds_are_normalized(self) -> None:
-        for bad_mode in ("invalid_mode", "auto", "display_transform"):
-            ctx = _FakeCtx(
+    def test_buffer_bounds_and_cli_display_resolution(self) -> None:
+        ctx = _FakeCtx(
+            {
+                "buffer_min_chars": 200,
+                "buffer_max_chars": 100,
+            }
+        )
+        settings = load_settings(ctx, hermes_config={})
+        self.assertEqual(settings.buffer_min_chars, 200)
+        self.assertEqual(settings.buffer_max_chars, 200)
+
+        # Hermes CLI precedence: display.platforms.cli.show_reasoning -> display.show_reasoning -> True
+        self.assertTrue(resolve_cli_show_reasoning({}))
+        self.assertFalse(resolve_cli_show_reasoning({"display": {"show_reasoning": False}}))
+        self.assertTrue(resolve_cli_show_reasoning({"display": {"show_reasoning": True}}))
+        self.assertFalse(
+            resolve_cli_show_reasoning(
                 {
-                    "mode": bad_mode,
-                    "buffer_min_chars": 200,
-                    "buffer_max_chars": 100,
+                    "display": {
+                        "show_reasoning": True,
+                        "platforms": {"cli": {"show_reasoning": False}},
+                    }
                 }
             )
-            settings = load_settings(ctx, hermes_config={})
-            self.assertEqual(settings.mode, "observer")
-            self.assertEqual(settings.buffer_min_chars, 200)
-            self.assertEqual(settings.buffer_max_chars, 200)
+        )
+        self.assertTrue(
+            resolve_cli_show_reasoning(
+                {
+                    "display": {
+                        "show_reasoning": False,
+                        "platforms": {"cli": {"show_reasoning": True}},
+                    }
+                }
+            )
+        )
+        self.assertFalse(
+            resolve_cli_show_reasoning(
+                {"display": {"platforms": {"cli": {"show_reasoning": "off"}}}}
+            )
+        )
+        self.assertFalse(resolve_stream_reasoning_deltas({}))
+        self.assertTrue(resolve_stream_reasoning_deltas({"plugins": {"stream_reasoning_deltas": True}}))
+        self.assertIn(
+            "display.platforms.cli.show_reasoning false",
+            format_show_reasoning_required_message(),
+        )
+
+    def test_new_settings_clamping_and_version_sync(self) -> None:
+        self.assertEqual(thinking_to.__version__, "0.2.0")
+        manifest_text = (Path(__file__).resolve().parent.parent / "plugin.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('version: "0.2.0"', manifest_text)
+        self.assertIn("auto_detect_language:", manifest_text)
+        self.assertIn("max_concurrency:", manifest_text)
+        self.assertIn("drain_on_stream_end_ms:", manifest_text)
+
+        # Clamping lower bounds
+        low = load_settings(
+            _FakeCtx(
+                {
+                    "auto_detect_language": "off",
+                    "max_concurrency": 0,
+                    "drain_on_stream_end_ms": -50,
+                }
+            )
+        )
+        self.assertFalse(low.auto_detect_language)
+        self.assertEqual(low.max_concurrency, 1)
+        self.assertEqual(low.drain_on_stream_end_ms, 0)
+
+        # Clamping upper bounds
+        high = load_settings(
+            _FakeCtx(
+                {
+                    "auto_detect_language": "yes",
+                    "max_concurrency": 99,
+                    "drain_on_stream_end_ms": 25000,
+                }
+            )
+        )
+        self.assertTrue(high.auto_detect_language)
+        self.assertEqual(high.max_concurrency, 4)
+        self.assertEqual(high.drain_on_stream_end_ms, 10000)
+
+        # Invalid/bool values fall back to defaults
+        invalid = load_settings(
+            _FakeCtx(
+                {
+                    "max_concurrency": True,
+                    "drain_on_stream_end_ms": "not-an-int",
+                }
+            )
+        )
+        self.assertEqual(invalid.max_concurrency, 2)
+        self.assertEqual(invalid.drain_on_stream_end_ms, 0)
+
+    def test_api_key_missing_warning(self) -> None:
+        # Neither api_key_env nor api_key set -> no warning
+        no_env = load_settings(_FakeCtx({}))
+        self.assertEqual(no_env.api_key_missing_warning(), "")
+
+        # api_key_env set and resolved -> no warning
+        resolved = load_settings(
+            _FakeCtx({"api_key_env": "GROQ_API_KEY"}),
+            secret_getter=lambda name, default=None: "gsk-secret" if name == "GROQ_API_KEY" else default,
+        )
+        self.assertEqual(resolved.api_key_missing_warning(), "")
+
+        # api_key_env set but unresolved -> warning mentioning env var name
+        missing = load_settings(
+            _FakeCtx({"api_key_env": "GROQ_API_KEY"}),
+            secret_getter=lambda _name, default=None: default,
+        )
+        warning = missing.api_key_missing_warning()
+        self.assertTrue(warning)
+        self.assertIn("GROQ_API_KEY", warning)
+
+        # Whitespace-only api_key still triggers warning
+        ws = PluginSettings(api_key_env="OPENROUTER_API_KEY", api_key="   ")
+        self.assertIn("OPENROUTER_API_KEY", ws.api_key_missing_warning())
 
 
 class TestThoughtStore(unittest.TestCase):
@@ -224,10 +376,160 @@ class TestThoughtStore(unittest.TestCase):
             self.assertEqual([r.translated_text for r in home_a], ["Мысль #3", "Мысль #2"])
 
             self.assertEqual(store.get_last(limit=0), [])
-            store.record_thought("Ephemeral", keep_history_count=0)
-            self.assertEqual(store.get_last(limit=5), [])
+            ephemeral = store.record_thought("Ephemeral", keep_history_count=0)
+            self.assertEqual(ephemeral.id, 0)
+            self.assertEqual(ephemeral.translated_text, "Ephemeral")
+            # keep_history_count=0 skips SQLite INSERT and DELETE completely
+            self.assertEqual(
+                [r.translated_text for r in store.get_last(limit=5)],
+                ["Мысль #4", "Мысль #3", "Мысль #2"],
+            )
         finally:
             conn.close()
+
+    def test_keep_history_zero_skips_sqlite_insert_and_delete(self) -> None:
+        # 1. With data_dir and keep_history_count=0, SQLite DB is not even created
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = ThoughtStore(keep_history_count=0, data_dir=tmp_path)
+            try:
+                rec = store.record_thought(
+                    "Do not persist",
+                    session_id="s-zero",
+                    stream_id="st-zero",
+                    hermes_home_key="home-z",
+                    target_language="ru",
+                    model="openai/gpt-oss-120b",
+                    original_len=14,
+                    fallback=True,
+                    skipped=False,
+                    latency_ms=3.5,
+                    created_at=1234.5,
+                )
+                self.assertEqual(rec.id, 0)
+                self.assertEqual(rec.session_id, "s-zero")
+                self.assertEqual(rec.stream_id, "st-zero")
+                self.assertEqual(rec.hermes_home_key, "home-z")
+                self.assertEqual(rec.translated_text, "Do not persist")
+                self.assertTrue(rec.fallback)
+                self.assertEqual(rec.latency_ms, 3.5)
+                self.assertEqual(rec.created_at, 1234.5)
+                self.assertFalse((tmp_path / "data.db").exists())
+            finally:
+                store.close()
+
+        # 2. db_factory is never even invoked when effective keep_n == 0
+        factory_called = False
+
+        def fail_factory() -> sqlite3.Connection:
+            nonlocal factory_called
+            factory_called = True
+            raise AssertionError("db_factory must not be called when keep_history_count == 0")
+
+        store_zero = ThoughtStore(keep_history_count=5, db_factory=fail_factory)
+        rec_override = store_zero.record_thought("Ephemeral override", keep_history_count=0)
+        self.assertEqual(rec_override.id, 0)
+        self.assertFalse(factory_called)
+
+    def test_owned_connection_pragmas_and_session_id_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = ThoughtStore(keep_history_count=10, data_dir=tmp_path)
+            try:
+                store.record_thought("First thought", session_id="sess-idx", stream_id="st-1")
+                conn = store._get_connection("default")
+
+                busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                self.assertEqual(busy_timeout, 5000)
+
+                journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                self.assertEqual(journal_mode, "wal")
+
+                indexes = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'thoughts'"
+                    ).fetchall()
+                }
+                self.assertIn("idx_thoughts_session_id", indexes)
+
+                # Verify index columns match (session_id, id DESC)
+                idx_info = conn.execute("PRAGMA index_xinfo(idx_thoughts_session_id)").fetchall()
+                # Columns in index_xinfo: (seqno, cid, name, desc, coll, key)
+                key_cols = [(row[2], row[3]) for row in idx_info if row[5] == 1]
+                self.assertEqual(key_cols, [("session_id", 0), ("id", 1)])
+            finally:
+                store.close()
+
+    def test_live_log_rotation_permission_error_resilience(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = ThoughtStore(
+                write_live_log=True,
+                live_log_max_bytes=80,
+                data_dir=tmp_path,
+            )
+            try:
+                first_path = store.append_live_log(
+                    "Initial entry long enough to exceed 80 bytes on next write.",
+                    session_id="s-win",
+                    stream_id="st-1",
+                )
+                assert first_path is not None
+
+                # Simulate Windows WinError 32 when Get-Content -Wait holds live.log open
+                win_err = PermissionError(13, "File is being used by another process")
+                fake_time = [100.0]
+
+                with (
+                    patch("thinking_to.store.os.replace", side_effect=win_err),
+                    patch("thinking_to.store.time.monotonic", side_effect=lambda: fake_time[0]),
+                    self.assertLogs("thinking_to.store", level="WARNING") as cm,
+                ):
+                    p2 = store.append_live_log(
+                        "Second entry appended despite rotation lock.",
+                        session_id="s-win",
+                        stream_id="st-2",
+                    )
+                    # Immediate repeat within cooldown must be deduplicated
+                    fake_time[0] = 105.0
+                    p3 = store.append_live_log(
+                        "Third entry appended without spamming warning.",
+                        session_id="s-win",
+                        stream_id="st-3",
+                    )
+                    self.assertEqual(len(cm.output), 1)
+                    self.assertIn("Failed to rotate", cm.output[0])
+
+                    # After cooldown elapses, warning may be emitted again
+                    fake_time[0] = 100.0 + _ROTATION_WARN_INTERVAL_S + 1.0
+                    p4 = store.append_live_log(
+                        "Fourth entry after cooldown logs again.",
+                        session_id="s-win",
+                        stream_id="st-4",
+                    )
+                    self.assertEqual(len(cm.output), 2)
+
+                self.assertEqual(p2, first_path)
+                self.assertEqual(p3, first_path)
+                self.assertEqual(p4, first_path)
+                content = first_path.read_text(encoding="utf-8")
+                self.assertIn("stream=st-1", content)
+                self.assertIn("stream=st-2", content)
+                self.assertIn("stream=st-3", content)
+                self.assertIn("stream=st-4", content)
+                self.assertFalse((tmp_path / LIVE_LOG_BACKUP_FILENAME).exists())
+
+                # Once lock clears, rotation succeeds normally
+                store.append_live_log(
+                    "Fifth entry rotates cleanly after lock release.",
+                    session_id="s-win",
+                    stream_id="st-5",
+                )
+                self.assertTrue((tmp_path / LIVE_LOG_BACKUP_FILENAME).exists())
+                self.assertIn("stream=st-5", first_path.read_text(encoding="utf-8"))
+            finally:
+                store.close()
 
     def test_legacy_table_migration_adds_skipped_column(self) -> None:
         conn = sqlite3.connect(":memory:", check_same_thread=False)

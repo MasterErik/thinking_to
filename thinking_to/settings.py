@@ -2,8 +2,8 @@
 
 Uses only the Hermes Public Plugin API (``agent.secret_scope``,
 ``hermes_constants``) with clean fallbacks so the module remains testable and
-importable without Hermes installed and compatible with both ``in_process`` and
-``host`` plugin isolation.
+importable without Hermes installed. At runtime ``in_process`` plugin isolation
+is required so ``ctx.post_message`` can route notices to the bound CLI session.
 """
 
 from __future__ import annotations
@@ -14,8 +14,6 @@ from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlsplit
 
 DEFAULT_ENABLED = True
-DEFAULT_TARGET_LANGUAGE = "ru"
-DEFAULT_MODE = "observer"
 DEFAULT_TRANSLATOR_MODEL = "openai/gpt-oss-120b"
 DEFAULT_BUFFER_MIN_CHARS = 120
 DEFAULT_BUFFER_MAX_CHARS = 450
@@ -25,8 +23,14 @@ DEFAULT_PRESERVE_ORIGINAL_ON_ERROR = True
 DEFAULT_KEEP_HISTORY_COUNT = 50
 DEFAULT_WRITE_LIVE_LOG = False
 DEFAULT_REASONING_EFFORT = "none"
+DEFAULT_AUTO_DETECT_LANGUAGE = True
+DEFAULT_MAX_CONCURRENCY = 2
+MIN_MAX_CONCURRENCY = 1
+MAX_MAX_CONCURRENCY = 4
+DEFAULT_DRAIN_ON_STREAM_END_MS = 0
+MIN_DRAIN_ON_STREAM_END_MS = 0
+MAX_DRAIN_ON_STREAM_END_MS = 10000
 
-VALID_MODES = frozenset({"observer"})
 _LANGUAGE_CODE_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*$")
 
 
@@ -48,10 +52,90 @@ def validate_language_code(lang: str) -> Optional[str]:
     """Validate a BCP-47/ISO language code; return an error message or ``None`` if valid."""
     raw = (lang or "").strip()
     if not raw:
-        return "target_language must not be empty."
+        return (
+            "target_language is required; set "
+            "plugins.entries.thinking-to.settings.target_language in config.yaml."
+        )
     if not _LANGUAGE_CODE_RE.match(raw):
         return f"target_language must be a valid language code (e.g. ru, en, uk, de, pt-BR), got {raw!r}."
     return None
+
+
+def _coerce_optional_bool(value: Any) -> Optional[bool]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def _load_hermes_config_readonly() -> Optional[Mapping[str, Any]]:
+    try:
+        from hermes_cli import config as config_mod
+
+        cfg = config_mod.load_config_readonly()
+        return cfg if isinstance(cfg, Mapping) else None
+    except Exception:
+        return None
+
+
+def resolve_cli_show_reasoning(
+    hermes_config: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Resolve effective ``hermes-cli`` ``show_reasoning`` flag.
+
+    Matches Hermes CLI precedence:
+    ``display.platforms.cli.show_reasoning`` -> ``display.show_reasoning`` -> ``True``.
+    """
+    cfg = hermes_config if hermes_config is not None else _load_hermes_config_readonly()
+    if not isinstance(cfg, Mapping):
+        return True
+    display = cfg.get("display")
+    if not isinstance(display, Mapping):
+        return True
+    platforms = display.get("platforms")
+    if isinstance(platforms, Mapping):
+        cli_cfg = platforms.get("cli")
+        if isinstance(cli_cfg, Mapping) and "show_reasoning" in cli_cfg:
+            cli_val = _coerce_optional_bool(cli_cfg.get("show_reasoning"))
+            if cli_val is not None:
+                return cli_val
+    if "show_reasoning" in display:
+        global_val = _coerce_optional_bool(display.get("show_reasoning"))
+        if global_val is not None:
+            return global_val
+    return True
+
+
+def resolve_stream_reasoning_deltas(
+    hermes_config: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Return effective ``plugins.stream_reasoning_deltas`` flag (default False)."""
+    cfg = hermes_config if hermes_config is not None else _load_hermes_config_readonly()
+    if not isinstance(cfg, Mapping):
+        return False
+    plugins_cfg = cfg.get("plugins")
+    if not isinstance(plugins_cfg, Mapping):
+        return False
+    val = _coerce_optional_bool(plugins_cfg.get("stream_reasoning_deltas"))
+    return bool(val) if val is not None else False
+
+
+def format_show_reasoning_required_message() -> str:
+    """Return user-facing error explaining that CLI ``show_reasoning`` must be off."""
+    return (
+        "thinking-to refused to activate: CLI show_reasoning must be off. "
+        "Run `hermes config set display.platforms.cli.show_reasoning false` "
+        "(or `/reasoning off` in hermes-cli) and restart."
+    )
 
 
 @dataclass(slots=True)
@@ -59,8 +143,7 @@ class PluginSettings:
     """Resolved runtime settings for ``thinking-to``."""
 
     enabled: bool = DEFAULT_ENABLED
-    target_language: str = DEFAULT_TARGET_LANGUAGE
-    mode: str = DEFAULT_MODE
+    target_language: str = ""
     translator_url: str = ""
     translator_model: str = DEFAULT_TRANSLATOR_MODEL
     api_key_env: str = ""
@@ -72,18 +155,26 @@ class PluginSettings:
     keep_history_count: int = DEFAULT_KEEP_HISTORY_COUNT
     write_live_log: bool = DEFAULT_WRITE_LIVE_LOG
     reasoning_effort: str = DEFAULT_REASONING_EFFORT
+    auto_detect_language: bool = DEFAULT_AUTO_DETECT_LANGUAGE
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY
+    drain_on_stream_end_ms: int = DEFAULT_DRAIN_ON_STREAM_END_MS
     api_key: str = field(default="", repr=False)
 
     @property
     def is_configured(self) -> bool:
-        """Return True when ``translator_url`` is present and valid."""
-        return validate_translator_url(self.translator_url) is None
+        """Return True when both ``translator_url`` and ``target_language`` are valid."""
+        return (
+            validate_translator_url(self.translator_url) is None
+            and validate_language_code(self.target_language) is None
+        )
 
     def missing_required_settings(self) -> tuple[str, ...]:
         """Return names of required settings that are currently missing/empty."""
         missing: list[str] = []
         if not (self.translator_url or "").strip():
             missing.append("translator_url")
+        if not (self.target_language or "").strip():
+            missing.append("target_language")
         return tuple(missing)
 
     def validation_errors(self) -> tuple[str, ...]:
@@ -101,15 +192,23 @@ class PluginSettings:
         """Return a user-facing prompt explaining missing or invalid config, or ``""``."""
         return format_missing_config_message(self)
 
+    def api_key_missing_warning(self) -> str:
+        """Return a warning when ``api_key_env`` is set but resolved empty, or ``""``."""
+        env_name = (self.api_key_env or "").strip()
+        if env_name and not (self.api_key or "").strip():
+            return (
+                f"api_key_env is set to {env_name!r}, but no secret was resolved; "
+                f"translator requests will be sent without an Authorization header."
+            )
+        return ""
+
 
 def format_missing_config_message(settings: PluginSettings) -> str:
     """Build a user-facing prompt asking to fill in required ``thinking-to`` settings."""
-    if "translator_url" in settings.missing_required_settings():
-        return (
-            "thinking-to is not configured: please set "
-            "plugins.entries.thinking-to.settings.translator_url "
-            "(OpenAI-compatible endpoint URL) in config.yaml."
-        )
+    missing = settings.missing_required_settings()
+    if missing:
+        keys = ", ".join(f"plugins.entries.thinking-to.settings.{k}" for k in missing)
+        return f"thinking-to is not configured: please set {keys} in config.yaml."
     errors = settings.validation_errors()
     if errors:
         return f"thinking-to configuration error: {'; '.join(errors)}"
@@ -132,7 +231,13 @@ def _as_bool(value: Any, default: bool) -> bool:
     return default
 
 
-def _as_int(value: Any, default: int, *, minimum: Optional[int] = None) -> int:
+def _as_int(
+    value: Any,
+    default: int,
+    *,
+    minimum: Optional[int] = None,
+    maximum: Optional[int] = None,
+) -> int:
     if value is None or isinstance(value, bool):
         return default
     try:
@@ -140,7 +245,9 @@ def _as_int(value: Any, default: int, *, minimum: Optional[int] = None) -> int:
     except (TypeError, ValueError):
         return default
     if minimum is not None and parsed < minimum:
-        return minimum
+        parsed = minimum
+    if maximum is not None and parsed > maximum:
+        parsed = maximum
     return parsed
 
 
@@ -212,10 +319,7 @@ def load_settings(
 
     get_secret_fn = secret_getter or _default_get_secret
 
-    raw_mode = _as_str(_raw_get("mode"), DEFAULT_MODE).lower()
-    mode = raw_mode if raw_mode in VALID_MODES else DEFAULT_MODE
-
-    raw_lang = _as_str(_raw_get("target_language"), DEFAULT_TARGET_LANGUAGE)
+    raw_lang = _as_str(_raw_get("target_language"))
     translator_url = _as_str(_raw_get("translator_url"))
     translator_model = _as_str(_raw_get("translator_model"), DEFAULT_TRANSLATOR_MODEL)
     api_key_env = _as_str(_raw_get("api_key_env"))
@@ -249,7 +353,6 @@ def load_settings(
     return PluginSettings(
         enabled=_as_bool(_raw_get("enabled"), DEFAULT_ENABLED),
         target_language=raw_lang,
-        mode=mode,
         translator_url=translator_url,
         translator_model=translator_model,
         api_key_env=api_key_env,
@@ -265,28 +368,50 @@ def load_settings(
         ),
         write_live_log=_as_bool(_raw_get("write_live_log"), DEFAULT_WRITE_LIVE_LOG),
         reasoning_effort=reasoning_effort,
+        auto_detect_language=_as_bool(
+            _raw_get("auto_detect_language"), DEFAULT_AUTO_DETECT_LANGUAGE
+        ),
+        max_concurrency=_as_int(
+            _raw_get("max_concurrency"),
+            DEFAULT_MAX_CONCURRENCY,
+            minimum=MIN_MAX_CONCURRENCY,
+            maximum=MAX_MAX_CONCURRENCY,
+        ),
+        drain_on_stream_end_ms=_as_int(
+            _raw_get("drain_on_stream_end_ms"),
+            DEFAULT_DRAIN_ON_STREAM_END_MS,
+            minimum=MIN_DRAIN_ON_STREAM_END_MS,
+            maximum=MAX_DRAIN_ON_STREAM_END_MS,
+        ),
         api_key=resolved_api_key,
     )
 
 
 __all__ = [
+    "DEFAULT_AUTO_DETECT_LANGUAGE",
     "DEFAULT_BUFFER_MAX_CHARS",
     "DEFAULT_BUFFER_MIN_CHARS",
+    "DEFAULT_DRAIN_ON_STREAM_END_MS",
     "DEFAULT_ENABLED",
     "DEFAULT_FLUSH_IDLE_MS",
     "DEFAULT_KEEP_HISTORY_COUNT",
-    "DEFAULT_MODE",
+    "DEFAULT_MAX_CONCURRENCY",
     "DEFAULT_PRESERVE_ORIGINAL_ON_ERROR",
     "DEFAULT_REASONING_EFFORT",
-    "DEFAULT_TARGET_LANGUAGE",
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_TRANSLATOR_MODEL",
     "DEFAULT_WRITE_LIVE_LOG",
+    "MAX_DRAIN_ON_STREAM_END_MS",
+    "MAX_MAX_CONCURRENCY",
+    "MIN_DRAIN_ON_STREAM_END_MS",
+    "MIN_MAX_CONCURRENCY",
     "PluginSettings",
-    "VALID_MODES",
     "format_missing_config_message",
+    "format_show_reasoning_required_message",
     "get_hermes_home_key",
     "load_settings",
+    "resolve_cli_show_reasoning",
+    "resolve_stream_reasoning_deltas",
     "validate_language_code",
     "validate_translator_url",
 ]

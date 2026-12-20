@@ -7,6 +7,7 @@ allowing injectable connections/directories for isolated unit tests.
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -16,11 +17,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+logger = logging.getLogger(__name__)
+
 PLUGIN_NAME = "thinking-to"
 DEFAULT_KEEP_HISTORY_COUNT = 50
 LIVE_LOG_FILENAME = "live.log"
 LIVE_LOG_BACKUP_FILENAME = "live.log.1"
 DEFAULT_LIVE_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
+_ROTATION_WARN_INTERVAL_S = 60.0
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS thoughts (
@@ -41,6 +45,8 @@ CREATE INDEX IF NOT EXISTS idx_thoughts_created_at
     ON thoughts (created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_thoughts_session_created
     ON thoughts (session_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_thoughts_session_id
+    ON thoughts (session_id, id DESC);
 """
 
 
@@ -82,6 +88,18 @@ def _default_plugin_data_dir() -> Path:
     from plugins.plugin_storage import plugin_data_dir
 
     return plugin_data_dir(PLUGIN_NAME)
+
+
+def _configure_owned_connection(conn: sqlite3.Connection) -> None:
+    """Apply best-effort SQLite concurrency PRAGMAs on store-owned connections."""
+    for pragma in (
+        "PRAGMA busy_timeout = 5000",
+        "PRAGMA journal_mode = WAL",
+    ):
+        try:
+            conn.execute(pragma)
+        except sqlite3.Error:
+            pass
 
 
 def _ensure_schema_and_migrations(conn: sqlite3.Connection) -> None:
@@ -129,6 +147,8 @@ class ThoughtStore:
         # External db_conn and Hermes plugin_db() connections are never closed here.
         self._closeable_conn_ids: set[int] = set()
         self._initialized_conn_ids: set[int] = set()
+        self._last_rotation_warn_ts: float = 0.0
+        self._last_rotation_warn_key: Optional[tuple[str, str]] = None
 
     def _resolve_home_key(self, explicit: Optional[str] = None) -> str:
         if explicit is not None:
@@ -151,6 +171,7 @@ class ThoughtStore:
                     str(self._data_dir / "data.db"),
                     check_same_thread=False,
                 )
+                _configure_owned_connection(conn)
                 closeable = True
             else:
                 conn = _default_plugin_db()
@@ -205,34 +226,33 @@ class ThoughtStore:
                 if keep_history_count is None
                 else max(0, int(keep_history_count))
             )
-            conn = self._get_connection(resolved_home_key)
-            cur = conn.execute(
-                """
-                INSERT INTO thoughts (
-                    session_id, stream_id, hermes_home_key, target_language,
-                    model, original_len, translated_text, fallback, skipped,
-                    latency_ms, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    session_id,
-                    stream_id,
-                    resolved_home_key,
-                    target_language,
-                    model,
-                    orig_len,
-                    translated_text,
-                    fallback_int,
-                    skipped_int,
-                    latency,
-                    ts,
-                ),
-            )
-            row_id = int(cur.lastrowid or 0)
-
             if keep_n == 0:
-                conn.execute("DELETE FROM thoughts")
+                row_id = 0
             else:
+                conn = self._get_connection(resolved_home_key)
+                cur = conn.execute(
+                    """
+                    INSERT INTO thoughts (
+                        session_id, stream_id, hermes_home_key, target_language,
+                        model, original_len, translated_text, fallback, skipped,
+                        latency_ms, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        stream_id,
+                        resolved_home_key,
+                        target_language,
+                        model,
+                        orig_len,
+                        translated_text,
+                        fallback_int,
+                        skipped_int,
+                        latency,
+                        ts,
+                    ),
+                )
+                row_id = int(cur.lastrowid or 0)
                 conn.execute(
                     """
                     DELETE FROM thoughts
@@ -242,7 +262,7 @@ class ThoughtStore:
                     """,
                     (keep_n,),
                 )
-            conn.commit()
+                conn.commit()
 
         return ThoughtRecord(
             id=row_id,
@@ -374,7 +394,27 @@ class ThoughtStore:
                     current_size = 0
                 if current_size > 0 and current_size + entry_bytes > max_bytes:
                     backup_path = log_path.with_name(LIVE_LOG_BACKUP_FILENAME)
-                    os.replace(log_path, backup_path)
+                    try:
+                        os.replace(log_path, backup_path)
+                    except OSError as exc:
+                        now_mono = time.monotonic()
+                        warn_key = (str(log_path), type(exc).__name__)
+                        if (
+                            self._last_rotation_warn_key != warn_key
+                            or (now_mono - self._last_rotation_warn_ts)
+                            >= _ROTATION_WARN_INTERVAL_S
+                        ):
+                            logger.warning(
+                                "Failed to rotate %s to %s (%s); appending without rotation",
+                                log_path,
+                                backup_path,
+                                exc,
+                            )
+                            self._last_rotation_warn_key = warn_key
+                            self._last_rotation_warn_ts = now_mono
+                    else:
+                        self._last_rotation_warn_key = None
+                        self._last_rotation_warn_ts = 0.0
 
             with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(entry)

@@ -1,7 +1,7 @@
 manifest_version: 2
 name: thinking-to
-version: "0.1.0"
-description: "Real-time translation of LLM internal reasoning streams into a target language while keeping original provider history and signatures untouched."
+version: "0.2.0"
+description: "Real-time CLI translation of LLM internal reasoning streams into a required target language. Requires display.platforms.cli.show_reasoning: false."
 kind: standalone
 license: MIT
 tags:
@@ -9,6 +9,7 @@ tags:
   - thinking
   - translation
   - streaming
+  - cli
 
 python_dependencies: []
 
@@ -26,15 +27,11 @@ config_schema:
   enabled:
     type: boolean
     default: true
-    description: "Enable or disable reasoning stream translation."
+    description: "Enable or disable reasoning translation and CLI display."
   target_language:
     type: string
-    default: "ru"
-    description: "Target language code for translated reasoning (e.g. ru, en, uk, de, pt-BR)."
-  mode:
-    type: string
-    default: "observer"
-    description: "Integration mode: observer (external plugin using on_stream_* hooks)."
+    default: ""
+    description: "Required target language code for translated reasoning (e.g. ru, en, uk, de, pt-BR)."
   translator_url:
     type: string
     default: ""
@@ -79,3 +76,15 @@ config_schema:
     type: boolean
     default: false
     description: "Also append translated reasoning chunks to <hermes_home>/plugin-data/thinking-to/live.log."
+  auto_detect_language:
+    type: boolean
+    default: true
+    description: "Automatically switch runtime target_language when user messages clearly shift language in pre_llm_call."
+  max_concurrency:
+    type: integer
+    default: 2
+    description: "Maximum concurrent in-flight translations per stream (clamped 1..4) while preserving FIFO delivery."
+  drain_on_stream_end_ms:
+    type: integer
+    default: 0
+    description: "Optional bounded wait in milliseconds on on_stream_end to let in-flight translations finish (clamped 0..10000; 0 keeps wait=False)."
