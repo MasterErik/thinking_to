@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import inspect
+import json
 import sqlite3
 import sys
 import tempfile
@@ -11,13 +12,15 @@ import threading
 import time
 import types
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from thinking_to.deepl_translator import DeepLTranslator
 from thinking_to.pipeline import ReasoningPipeline
 from thinking_to.settings import PluginSettings
 from thinking_to.store import ThoughtStore
-from thinking_to.translator import TranslationResult
+from thinking_to.translator import TranslationResult, Translator
 
 _PROFILE_VAR: contextvars.ContextVar[str] = contextvars.ContextVar(
     "test_profile_var", default="unset"
@@ -1770,6 +1773,248 @@ class TestAdaptiveCoalescingAndNagle(unittest.TestCase):
                 self.assertEqual(len(state.chunker), 120)
 
                 pipeline.end_stream("s-fbk", "st3", wait=True)
+            finally:
+                pipeline.shutdown()
+
+
+class _MockDeepLPipelineServer:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, object]] = []
+        self.status_code: int = 200
+        self.error_body: bytes = b'{"message": "error"}'
+        self.first_request_entered = threading.Event()
+        self.release_first_request = threading.Event()
+        self.hold_first_request = False
+        self._lock = threading.Lock()
+        state = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                with state._lock:
+                    req_idx = len(state.requests)
+                    state.requests.append(
+                        {"path": self.path, "headers": hdrs, "body": body}
+                    )
+                if state.hold_first_request and req_idx == 0:
+                    state.first_request_entered.set()
+                    state.release_first_request.wait(timeout=2.0)
+
+                if state.status_code != 200:
+                    code = state.status_code
+                    payload = state.error_body
+                else:
+                    code = 200
+                    src = body["text"][0]
+                    lang = body["target_lang"]
+                    payload = json.dumps(
+                        {"translations": [{"text": f"[{lang}] {src}"}]}
+                    ).encode("utf-8")
+
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        host, port = self._server.server_address
+        self.v2_url = f"http://{host}:{port}/v2"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.requests.clear()
+        self.status_code = 200
+        self.error_body = b'{"message": "error"}'
+        self.first_request_entered.clear()
+        self.release_first_request.clear()
+        self.hold_first_request = False
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+class TestReasoningPipelineDeepL(unittest.TestCase):
+    server: _MockDeepLPipelineServer
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = _MockDeepLPipelineServer()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.close()
+
+    def setUp(self) -> None:
+        self.server.reset()
+
+    def test_deepl_backend_end_to_end_xml_masking_languages_and_adaptive_coalescing(
+        self,
+    ) -> None:
+        bt = chr(96)
+        delivered: list[TranslationResult] = []
+        screen_out: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    translator_backend="deepl",
+                    translator_url=self.server.v2_url,
+                    api_key="pipeline-free-key:fx",
+                    target_language="et",
+                    buffer_min_chars=25,
+                    buffer_max_chars=220,
+                    max_concurrency=2,
+                    adaptive_chunking=True,
+                ),
+                store=store,
+                on_chunk_delivered=lambda _k, res: delivered.append(res),
+                output_writer=screen_out.append,
+            )
+            try:
+                self.assertIsInstance(pipeline._get_config().translator, DeepLTranslator)
+
+                # Hold Chunk 0 so Chunk 1 & Chunk 2 coalesce under adaptive Nagle pacing
+                self.server.hold_first_request = True
+                pipeline.start_stream("s-deepl", "st1")
+                c0 = f"Check {bt}parse_xml(){bt} in C:\\Users\\dev\\a.py now. "
+                c1 = "Second sentence waits in queue cleanly. "
+                c2 = "Third sentence coalesces with second. "
+                pipeline.push_delta(c0, session_id="s-deepl", stream_id="st1")
+                self.assertTrue(self.server.first_request_entered.wait(timeout=2.0))
+                pipeline.push_delta(c1, session_id="s-deepl", stream_id="st1")
+                pipeline.push_delta(c2, session_id="s-deepl", stream_id="st1")
+                self.server.release_first_request.set()
+                self.assertTrue(
+                    pipeline.end_stream("s-deepl", "st1", wait=True, timeout_s=3.0)
+                )
+
+                # Adaptive coalescing merges c1+c2 into a single DeepL call -> 2 requests total
+                self.assertEqual(len(self.server.requests), 2)
+                req0 = self.server.requests[0]
+                self.assertEqual(
+                    req0["headers"]["authorization"],
+                    "DeepL-Auth-Key pipeline-free-key:fx",
+                )
+                self.assertEqual(req0["body"]["target_lang"], "ET")
+                self.assertEqual(req0["body"]["tag_handling"], "xml")
+                self.assertEqual(req0["body"]["ignore_tags"], ["keep"])
+                self.assertNotIn("parse_xml()", req0["body"]["text"][0])
+                self.assertNotIn("C:\\Users\\dev\\a.py", req0["body"]["text"][0])
+
+                # Code and Windows path restored verbatim in delivered text
+                self.assertEqual(delivered[0].text, f"[ET] {c0}")
+                self.assertEqual(delivered[0].model, "deepl-free")
+                self.assertIn(c1, delivered[1].text)
+                self.assertIn(c2, delivered[1].text)
+                self.assertIn("parse_xml()", "".join(screen_out))
+
+                # Per-session language switches to Finnish ("fi") and Russian ("ru")
+                self.server.reset()
+                pipeline.set_session_language("s-fi", "fi")
+                pipeline.push_delta(
+                    "Checking Finnish reasoning translation.",
+                    session_id="s-fi",
+                    stream_id="st-fi",
+                )
+                self.assertTrue(pipeline.end_stream("s-fi", "st-fi", wait=True))
+                self.assertEqual(self.server.requests[-1]["body"]["target_lang"], "FI")
+
+                pipeline.set_session_language("s-ru", "ru")
+                pipeline.push_delta(
+                    "Checking Russian reasoning translation.",
+                    session_id="s-ru",
+                    stream_id="st-ru",
+                )
+                self.assertTrue(pipeline.end_stream("s-ru", "st-ru", wait=True))
+                self.assertEqual(self.server.requests[-1]["body"]["target_lang"], "RU")
+
+                # Skipped English chunk records model="deepl" (not openai/gpt-oss-120b)
+                pipeline.set_session_language("s-en", "en")
+                pipeline.push_delta(
+                    "Direct English reasoning skipped by pipeline.",
+                    session_id="s-en",
+                    stream_id="st-en",
+                )
+                self.assertTrue(pipeline.end_stream("s-en", "st-en", wait=True))
+                en_rows = store.get_last(1, session_id="s-en")
+                self.assertEqual(len(en_rows), 1)
+                self.assertTrue(en_rows[0].skipped)
+                self.assertEqual(en_rows[0].model, "deepl")
+            finally:
+                self.server.release_first_request.set()
+                pipeline.shutdown()
+
+    def test_deepl_backend_update_settings_and_quota_456_circuit_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _make_store(tmp)
+            pipeline = ReasoningPipeline(
+                _make_settings(
+                    translator_backend="deepl",
+                    translator_url=self.server.v2_url,
+                    api_key="quota-key:fx",
+                    target_language="ru",
+                    buffer_min_chars=20,
+                    buffer_max_chars=120,
+                    max_concurrency=1,
+                    adaptive_chunking=False,
+                ),
+                store=store,
+            )
+            try:
+                tr_initial = pipeline._get_config().translator
+                self.assertIsInstance(tr_initial, DeepLTranslator)
+
+                # Non-transport setting change reuses DeepLTranslator and updates target_language
+                pipeline.update_settings(target_language="fi")
+                self.assertIs(pipeline._get_config().translator, tr_initial)
+                self.assertEqual(tr_initial.config.target_language, "fi")
+
+                # Switching backend to openai rebuilds translator as Translator
+                pipeline.update_settings(translator_backend="openai")
+                self.assertIsInstance(pipeline._get_config().translator, Translator)
+
+                # Switch back to deepl and trigger HTTP 456 quota exceeded
+                pipeline.update_settings(
+                    translator_backend="deepl",
+                    target_language="ru",
+                )
+                self.assertIsInstance(pipeline._get_config().translator, DeepLTranslator)
+
+                self.server.status_code = 456
+                self.server.error_body = b'{"message": "Quota exceeded"}'
+
+                with self.assertLogs("thinking_to", level="WARNING") as logs:
+                    pipeline.push_delta(
+                        "First chunk triggers 456 quota limit. ",
+                        session_id="s-quota",
+                        stream_id="st1",
+                    )
+                    pipeline.push_delta(
+                        "Second chunk short-circuits immediately. ",
+                        session_id="s-quota",
+                        stream_id="st1",
+                    )
+                    self.assertTrue(pipeline.end_stream("s-quota", "st1", wait=True))
+
+                self.assertTrue(any("HTTP 456" in m for m in logs.output))
+                self.assertEqual(len(self.server.requests), 1)
+                stats = pipeline.get_stats()
+                self.assertTrue(stats["circuit_open"])
+                self.assertEqual(stats["fallback_chunks"], 2)
             finally:
                 pipeline.shutdown()
 

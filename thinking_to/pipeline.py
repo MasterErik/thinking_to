@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional
 
 from thinking_to.chunker import ChunkSlice, ReasoningChunker
+from thinking_to.deepl_translator import DeepLConfig, DeepLTranslator
 from thinking_to.settings import (
     MAX_MAX_CONCURRENCY,
     PluginSettings,
@@ -273,7 +274,23 @@ class ReasoningPipeline:
             return self._config
 
     @staticmethod
-    def _build_translator(settings: PluginSettings) -> Translator:
+    def _default_model_label(cfg: PluginSettings) -> str:
+        if (cfg.translator_backend or "").strip().lower() == "deepl":
+            return "deepl"
+        return cfg.translator_model
+
+    @staticmethod
+    def _build_translator(settings: PluginSettings) -> Any:
+        if (settings.translator_backend or "").strip().lower() == "deepl":
+            return DeepLTranslator(
+                DeepLConfig(
+                    translator_url=settings.effective_translator_url,
+                    api_key=settings.api_key,
+                    target_language=settings.target_language,
+                    timeout_s=settings.timeout_s,
+                    preserve_original_on_error=settings.preserve_original_on_error,
+                )
+            )
         return Translator(
             TranslatorConfig(
                 translator_url=settings.translator_url,
@@ -469,7 +486,7 @@ class ReasoningPipeline:
             fallback=False,
             latency_ms=0.0,
             error=None,
-            model=cfg.translator_model,
+            model=self._default_model_label(cfg),
             target_language=item.target_language,
             skipped=True,
         )
@@ -504,7 +521,7 @@ class ReasoningPipeline:
                 fallback=True,
                 latency_ms=0.0,
                 error=str(exc),
-                model=cfg.translator_model,
+                model=self._default_model_label(cfg),
                 target_language=lang,
                 skipped=False,
             )
@@ -559,7 +576,7 @@ class ReasoningPipeline:
                     stream_id=stream_id,
                     hermes_home_key=home_key,
                     target_language=lang,
-                    model=result.model or cfg.translator_model,
+                    model=result.model or self._default_model_label(cfg),
                     original_len=len(item.text),
                     fallback=result.fallback,
                     skipped=result.skipped,
@@ -1203,7 +1220,8 @@ class ReasoningPipeline:
 
             old_s = old_cfg.settings
             same_transport = (
-                old_s.translator_url == new_settings.translator_url
+                old_s.translator_backend == new_settings.translator_backend
+                and old_s.translator_url == new_settings.translator_url
                 and old_s.translator_model == new_settings.translator_model
                 and old_s.api_key == new_settings.api_key
                 and old_s.timeout_s == new_settings.timeout_s
@@ -1219,7 +1237,7 @@ class ReasoningPipeline:
                 new_translator = old_cfg.translator
                 accepts_context = old_cfg.accepts_context
                 accepts_in_code_fence = old_cfg.accepts_in_code_fence
-                if isinstance(new_translator, Translator):
+                if isinstance(new_translator, (Translator, DeepLTranslator)):
                     new_translator.config.target_language = new_settings.target_language
                     if self._external_translator:
                         new_translator.config.timeout_s = new_settings.timeout_s

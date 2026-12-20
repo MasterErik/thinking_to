@@ -6,7 +6,7 @@ Documentation: [docs/architecture.md](docs/architecture.md).
 ## 1. Purpose
 
 `thinking_to` is a standalone external plugin for **Hermes Agent (`hermes-cli`)** (Plugin Manifest v2, Python 3.11+, pure stdlib, no core patches).
-It translates LLM internal reasoning streams (`kind="reasoning"`) into a required `target_language` in real time using a fast translator model (default: `openai/gpt-oss-120b`) over a required OpenAI-compatible `translator_url`, and delivers every translated chunk in full to the bound session via `ctx.post_message`.
+It translates LLM internal reasoning streams (`kind="reasoning"`) into a required `target_language` in real time using either an OpenAI-compatible translator LLM (`translator_backend: "openai"`, default model `openai/gpt-oss-120b` over a required `translator_url`) or the DeepL API v2 Free/Pro backend (`translator_backend: "deepl"`, auto-routing Free `:fx` vs Pro endpoints with XML code masking), and delivers every translated chunk in full to the bound session via `ctx.post_message`.
 
 ## 2. Critical Invariants (Do Not Break)
 
@@ -24,11 +24,12 @@ It translates LLM internal reasoning streams (`kind="reasoning"`) into a require
    - Whitespace-only chunks increment `_skipped_chunks` and notify `on_chunk_delivered`, but are NOT emitted to screen or recorded in `ThoughtStore` / `live.log`.
    - Classic `hermes-cli` renders `ctx.post_message` notices at turn end via `_flush_credit_notices()`. Each chunk is posted once (not via `handle.edit`) because classic `hermes-cli` appends every notice instead of deduplicating by key.
 4. **Recursion protection & HTTP hardening:**
-   - Translator requests run directly via thread-local HTTP/1.1 keep-alive connections (`http.client`, outside `AIAgent`, no `reasoning_callback`) with 1-time stale-socket reconnect+retry, HTTP/HTTPS proxy support, safe `307`/`308` redirect handling (max 2 hops, cross-origin `Authorization` stripped), single wall-clock `timeout_s` deadline across retries, response body cap (`2 MiB`), automatic `max_tokens` cap, and a thread-safe circuit breaker (`circuit_open`).
-   - Source text is wrapped in collision-free `<text>...</text>` tags (with optional read-only `<context>...</context>` continuity block and `in_code_fence` preservation guidance), and translator reasoning is disabled (`reasoning_effort: "none"` and `reasoning: {"enabled": False}` in `auto` mode, with sequential HTTP `400`/`422` retry inspecting up to 4096 bytes that downgrades `reasoning_effort` to `"low"` and caches overrides per `(endpoint, model)` before stripping rejected keys, expands auto `max_tokens` when reasoning stays active, retries once on empty-content length/reasoning starvation, and logs `finish_reason`/`reasoning_len` diagnostics).
+   - Both backends share `thinking_to/http_transport.py`: thread-local HTTP/1.1 keep-alive connections (`http.client`, outside `AIAgent`, no `reasoning_callback`) with 1-time stale-socket reconnect+retry, HTTP/HTTPS proxy support, safe `307`/`308` redirect handling (max 2 hops, cross-origin `Authorization` stripped), single wall-clock `timeout_s` deadline across retries, response body cap (`2 MiB`), and a thread-safe `CircuitBreaker` (`circuit_open`, plus `trip_immediately` for DeepL HTTP `456` quota exhaustion).
+   - OpenAI backend (`translator.py`): source text is wrapped in collision-free `<text>...</text>` tags (with optional read-only `<context>...</context>` continuity block and `in_code_fence` preservation guidance), automatic `max_tokens` cap, and translator reasoning disabled (`reasoning_effort: "none"` and `reasoning: {"enabled": False}` in `auto` mode, with sequential HTTP `400`/`422` retry inspecting up to 4096 bytes that downgrades `reasoning_effort` to `"low"` and caches overrides per `(endpoint, model)` before stripping rejected keys, expands auto `max_tokens` when reasoning stays active, retries once on empty-content length/reasoning starvation, and logs `finish_reason`/`reasoning_len` diagnostics).
+   - DeepL backend (`deepl_translator.py` + `code_mask.py`): masks fenced code blocks, inline backtick spans, URLs, and Windows/POSIX paths into `<keep>K{idx}</keep>` XML placeholders (`tag_handling="xml"`, `ignore_tags=["keep"]`, `preserve_formatting=True`), skips chunks with no translatable prose in 0 ms, forwards sanitized plain-text `context`, uses `Authorization: DeepL-Auth-Key <key>`, maps BCP-47/ISO codes to DeepL `target_lang`, trips the circuit breaker immediately on HTTP `456` (`quota_cooldown_s=120s`), adds actionable Free/Pro endpoint mismatch hints on HTTP `403`, and fails open without tripping the circuit breaker on HTTP `400` or corrupted placeholder restoration.
    - When the main model emits no `kind="reasoning"` deltas, the plugin makes zero translator requests.
-5. **Required `translator_url` + `target_language` and strict secrets:**
-   - Both `translator_url` and `target_language` are required; **no** default language and **no** silent fallback to unrelated `auxiliary.*` blocks in `config.yaml` (dead `llm_client` / `auxiliary_task` paths are removed). When either is missing or invalid, the plugin logs a warning, reports it in `/thinking-to status` / `on`, and skips stream work.
+5. **Backend-specific required settings (`translator_url`, `api_key_env`, `target_language`) and strict secrets:**
+   - `target_language` is always required; `translator_url` is required for `translator_backend="openai"` and optional for `translator_backend="deepl"` (auto-resolves to `https://api-free.deepl.com/v2/translate` for `:fx`/unset keys or `https://api.deepl.com/v2/translate` for Pro keys); `api_key_env` (or resolved `api_key`) is required for `deepl`. **No** default language and **no** silent fallback to unrelated `auxiliary.*` blocks in `config.yaml` (dead `llm_client` / `auxiliary_task` paths are removed). When required settings are missing or invalid, the plugin logs a warning, reports it in `/thinking-to status` / `on`, and skips stream work.
    - Secrets are resolved strictly via `agent.secret_scope.get_secret` (using `api_key_env`). Never store plaintext `api_key` in `config.yaml`/`plugin.yaml`, never read `os.environ` directly, and always keep `repr=False` on `api_key` fields. `api_key_missing_warning()` surfaces unset secrets at startup and in `/thinking-to status`.
 6. **Zero-LLM skip rules:**
    - A chunk is skipped in 0 ms (`skipped=True`) when blank, when `ChunkSlice.is_pure_code` is `True` (pure fenced code block), or when the primary subtag of effective `target_language` is `"en"`.
@@ -75,15 +76,20 @@ thinking_to/
 │   └── architecture.md             # entry points, invariants, and data flow
 ├── thinking_to/
 │   ├── __init__.py                 # package version (0.2.0)
-│   ├── settings.py                 # PluginSettings, required URL/lang, CLI display checks, API key warning
+│   ├── settings.py                 # PluginSettings, backend/URL/lang validation, DeepL URL routing, API key warning
 │   ├── lang_detect.py              # language alias normalization & user-message language detection
 │   ├── chunker.py                  # incremental streaming buffer + adaptive sizing + ChunkSlice meta
-│   ├── translator.py               # HTTP/1.1 keep-alive pool, proxy/redirect, circuit breaker, 400/422 cache
+│   ├── http_transport.py           # shared HTTP/1.1 keep-alive pool, proxy/redirect, bounded reads, CircuitBreaker
+│   ├── code_mask.py                # pure-stdlib XML code/URL/path protection (<keep>) for DeepL
+│   ├── translator.py               # OpenAI-compatible HTTP client, 400/422 reasoning retry cache
+│   ├── deepl_translator.py         # DeepL API v2 Free/Pro client with XML code masking & HTTP 456 quota breaker
 │   ├── pipeline.py                 # per-session lang, contextvars isolation, Nagle coalescing, FIFO concurrency
 │   └── store.py                    # SQLite (WAL, skipped migration, keep=0 skip) & resilient live.log rotation
 └── tests/
     ├── conftest.py
     ├── test_chunker.py
+    ├── test_code_mask.py
+    ├── test_deepl_translator.py
     ├── test_lang_detect.py
     ├── test_translator.py
     ├── test_pipeline.py

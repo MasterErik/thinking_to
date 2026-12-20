@@ -27,7 +27,11 @@ Stock `hermes plugins install` does not execute post-install scripts automatical
 
 ## Configure (`~/.hermes/config.yaml`)
 
-Both `translator_url` and `target_language` are **required**. Never store raw API keys in `config.yaml` — pass the secret/env variable name via `api_key_env`.
+`target_language` is always **required**. Never store raw API keys in `config.yaml` — pass the secret/env variable name via `api_key_env`.
+
+### Option A — OpenAI-compatible LLM (`translator_backend: "openai"`, default)
+
+Both `translator_url` and `target_language` are **required**.
 
 ```yaml
 display:
@@ -42,8 +46,9 @@ plugins:
     thinking-to:
       enabled: true
       settings:
-        translator_url: "https://openrouter.ai/api/v1" # required
-        target_language: "ru" # required (e.g. ru, uk, en, de, pt-BR)
+        translator_backend: "openai" # default
+        translator_url: "https://openrouter.ai/api/v1" # required for openai
+        target_language: "ru" # required (e.g. ru, et, fi, uk, en, de, pt-BR)
         translator_model: "openai/gpt-oss-120b"
         api_key_env: "OPENROUTER_API_KEY"
         auto_detect_language: true # per-session language auto-detection in pre_llm_call
@@ -53,13 +58,46 @@ plugins:
         write_live_log: false
 ```
 
+### Option B — DeepL API Free (500k chars/month) or Pro (`translator_backend: "deepl"`)
+
+DeepL provides fast, low-cost neural translation (500,000 characters/month free tier) with built-in XML code protection (`thinking_to/code_mask.py`) so fenced code blocks, inline code spans, URLs, and Windows/POSIX paths are preserved verbatim via `<keep>` tags.
+
+```yaml
+display:
+  platforms:
+    cli:
+      show_reasoning: false # required for thinking-to to activate
+
+plugins:
+  stream_reasoning_deltas: true # required so reasoning deltas reach the plugin
+  isolation: in_process # required for ctx.post_message
+  entries:
+    thinking-to:
+      enabled: true
+      settings:
+        translator_backend: "deepl"
+        api_key_env: "DEEPL_API_KEY" # required for deepl (resolved via agent.secret_scope)
+        target_language: "ru" # required (e.g. ru, et, fi, uk, de, pt-BR, zh-CN)
+        # translator_url is optional for deepl:
+        # - Free keys ending in ':fx' auto-select https://api-free.deepl.com/v2/translate
+        # - Pro keys (no ':fx') auto-select https://api.deepl.com/v2/translate
+        auto_detect_language: true
+        adaptive_chunking: true
+        max_concurrency: 2
+```
+
+- **Auto endpoint routing:** omit `translator_url` to automatically route Free keys (ending in `:fx`) to `https://api-free.deepl.com/v2/translate` and Pro keys to `https://api.deepl.com/v2/translate`. If an explicit URL mismatches your key tier (`HTTP 403`), the error log includes an actionable Free/Pro endpoint hint.
+- **XML code protection & zero-cost skips:** prose is sent with `tag_handling: "xml"` and `ignore_tags: ["keep"]`, masking fenced code blocks, inline backtick spans, URLs, and Windows/POSIX paths verbatim; chunks containing only code/URLs/paths (no translatable prose) skip the API call in 0 ms and consume 0 characters of quota.
+- **Quota handling (`HTTP 456`):** when the monthly character quota is reached (`HTTP 456`), `thinking-to` trips the circuit breaker immediately (default 120 s cooldown), logs a clear warning, and fails open to the original reasoning text without hammering DeepL.
+
+### General Notes
+
 - Native CLI `show_reasoning` is checked dynamically (`display.platforms.cli.show_reasoning` → `display.show_reasoning` → default `true`). All hooks/tools remain registered for clean validation, but remain no-ops while `show_reasoning` is `true` and activate automatically once disabled.
-- `translator_url` and `target_language` are both required; there is no fallback to `auxiliary.*` and no default language. If `api_key_env` is configured but resolves empty, a warning is logged and shown in `/thinking-to status`.
+- There is no fallback to `auxiliary.*` and no default language. If `api_key_env` is configured but resolves empty, a warning is logged and shown in `/thinking-to status`.
 - Translated chunks (as well as non-blank skipped chunks for `en` or pure fenced code blocks, and fail-open fallback chunks) are delivered in full inside a per-stream `[thinking]` block to the exact bound session via `ctx.post_message`. In classic `hermes-cli`, notices are displayed at turn end (after the reply); on Desktop/Ink TUI they appear directly in that session.
-- Translator requests use thread-local HTTP/1.1 keep-alive connections with automatic stale-socket retry, proxy support, safe `307`/`308` redirect handling, collision-free `<text>` delimiters, read-only continuity context, bounded response size, and a thread-safe circuit breaker (reported in `/thinking-to status`).
-- Translator failures/fallbacks are logged via `logger.warning` so HTTP errors (e.g. Groq `429`) are visible in `errors.log`.
-- `reasoning_effort: "none"` is sent by default and automatically stripped if the endpoint rejects it with HTTP `400`/`422` (cached per endpoint/model).
-- Paths ending in `/chat/completions` are kept as-is; versioned paths (`/v2`, `/api/paas/v4`, etc.) get `/chat/completions` appended; empty/`/` paths get `/v1/chat/completions`.
+- Both backends share a hardened thread-local HTTP/1.1 keep-alive transport (`thinking_to/http_transport.py`) with automatic stale-socket retry, proxy support, safe `307`/`308` redirect handling, bounded response size, and a thread-safe circuit breaker (reported in `/thinking-to status`).
+- Translator failures/fallbacks are logged via `logger.warning` so HTTP errors (e.g. Groq `429` or DeepL `456`) are visible in `errors.log`.
+- For `openai`, `reasoning_effort: "none"` is sent by default and automatically downgraded/stripped if the endpoint rejects it with HTTP `400`/`422` (cached per endpoint/model); paths ending in `/chat/completions` are kept as-is, versioned paths (`/v2`, `/api/paas/v4`, etc.) get `/chat/completions` appended, and empty/`/` paths get `/v1/chat/completions`.
 
 ## Commands
 

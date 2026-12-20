@@ -1170,6 +1170,183 @@ class TestPluginEntryPoint(unittest.TestCase):
         )
         self.assertEqual(rt._sessions, {})
 
+    def test_deepl_backend_full_plugin_lifecycle_status_code_masking_and_456(
+        self,
+    ) -> None:
+        bt = chr(96)
+        deepl_requests: list[dict[str, Any]] = []
+        deepl_state: dict[str, Any] = {"status": 200}
+
+        class _DeepLHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                deepl_requests.append(
+                    {"path": self.path, "headers": hdrs, "body": body}
+                )
+                if deepl_state["status"] != 200:
+                    err = b'{"message": "Quota exceeded"}'
+                    self.send_response(deepl_state["status"])
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
+                src = body["text"][0]
+                lang = body["target_lang"]
+                payload = json.dumps(
+                    {"translations": [{"text": f"[DEEPL:{lang}] {src}"}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        deepl_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DeepLHandler)
+        d_host, d_port = deepl_srv.server_address
+        deepl_url = f"http://{d_host}:{d_port}/v2"
+        d_thread = threading.Thread(target=deepl_srv.serve_forever, daemon=True)
+        d_thread.start()
+
+        try:
+            with mock.patch(
+                "thinking_to.settings._default_get_secret",
+                side_effect=lambda name, default=None: (
+                    "plugin-free-secret:fx" if name == "DEEPL_API_KEY" else default
+                ),
+            ):
+                ctx = self._register_with_temp_store(
+                    {
+                        "translator_backend": "deepl",
+                        "translator_url": deepl_url,
+                        "api_key_env": "DEEPL_API_KEY",
+                        "target_language": "et",
+                        "buffer_min_chars": 20,
+                        "buffer_max_chars": 200,
+                    }
+                )
+
+            cmd = ctx.commands["thinking-to"]["handler"]
+            status_out = cmd("status")
+            self.assertIn("thinking-to: on", status_out)
+            self.assertIn("backend=deepl", status_out)
+            self.assertIn("target_language=et", status_out)
+            self.assertIn(f"translator_url={deepl_url}", status_out)
+            self.assertNotIn("translator_model=", status_out)
+            self.assertIn("circuit_open=false", status_out)
+
+            # 1) Translate reasoning with inline code + POSIX path into Estonian ("ET")
+            ctx.hooks["on_stream_start"](session_id="s-deepl", turn_id="t1")
+            ctx.hooks["on_stream_delta"](
+                session_id="s-deepl",
+                turn_id="t1",
+                kind="reasoning",
+                delta=f"Inspect {bt}load_settings(){bt} inside thinking_to/settings.py first.",
+            )
+            ctx.hooks["on_stream_end"](session_id="s-deepl", turn_id="t1")
+            recs = self._wait_for_records(1, session_id="s-deepl")
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0].model, "deepl-free")
+            self.assertIn("[DEEPL:ET]", recs[0].translated_text)
+            self.assertIn(f"{bt}load_settings(){bt}", recs[0].translated_text)
+            self.assertIn("thinking_to/settings.py", recs[0].translated_text)
+            self.assertTrue(
+                any(
+                    f"{bt}load_settings(){bt}" in msg and "[DEEPL:ET]" in msg
+                    for msg in ctx.posted_messages
+                )
+            )
+
+            self.assertEqual(len(deepl_requests), 1)
+            self.assertEqual(
+                deepl_requests[0]["headers"]["authorization"],
+                "DeepL-Auth-Key plugin-free-secret:fx",
+            )
+            self.assertEqual(deepl_requests[0]["body"]["target_lang"], "ET")
+            self.assertEqual(deepl_requests[0]["body"]["tag_handling"], "xml")
+            self.assertNotIn("load_settings()", deepl_requests[0]["body"]["text"][0])
+
+            # 2) Auto-detect Finnish user message -> per-session switch to FI
+            ctx.hooks["pre_llm_call"](
+                session_id="s-deepl",
+                user_message="Voisitko selittää miten tämä funktio toimii ja tarkistaa testit?",
+            )
+            ctx.hooks["on_stream_start"](session_id="s-deepl", turn_id="t2")
+            ctx.hooks["on_stream_delta"](
+                session_id="s-deepl",
+                turn_id="t2",
+                kind="reasoning",
+                delta="Reviewing the Finnish explanation details carefully.",
+            )
+            ctx.hooks["on_stream_end"](session_id="s-deepl", turn_id="t2")
+            recs2 = self._wait_for_records(2, session_id="s-deepl")
+            self.assertEqual(len(recs2), 2)
+            self.assertEqual(deepl_requests[-1]["body"]["target_lang"], "FI")
+
+            # 3) HTTP 456 quota exceeded -> logs warning, fails open, status shows circuit_open=true
+            deepl_state["status"] = 456
+            with self.assertLogs("thinking_to", level="WARNING") as logs:
+                ctx.hooks["on_stream_start"](session_id="s-quota", turn_id="t3")
+                ctx.hooks["on_stream_delta"](
+                    session_id="s-quota",
+                    turn_id="t3",
+                    kind="reasoning",
+                    delta="Quota limit hit during translation.",
+                )
+                ctx.hooks["on_stream_end"](session_id="s-quota", turn_id="t3")
+                q_recs = self._wait_for_records(1, session_id="s-quota")
+
+            self.assertTrue(any("HTTP 456" in m for m in logs.output))
+            self.assertEqual(len(q_recs), 1)
+            self.assertTrue(q_recs[0].fallback)
+            self.assertEqual(
+                q_recs[0].translated_text,
+                "Quota limit hit during translation.",
+            )
+            status_open = cmd("status")
+            self.assertIn("circuit_open=true", status_open)
+            self.assertIn("circuit breaker is open", status_open.lower())
+        finally:
+            deepl_srv.shutdown()
+            deepl_srv.server_close()
+            d_thread.join(timeout=2.0)
+
+    def test_deepl_status_shows_auto_resolved_free_url_when_translator_url_omitted(
+        self,
+    ) -> None:
+        with mock.patch(
+            "thinking_to.settings._default_get_secret",
+            side_effect=lambda name, default=None: (
+                "auto-free-key:fx" if name == "DEEPL_API_KEY" else default
+            ),
+        ):
+            ctx = self._register_with_temp_store(
+                {
+                    "translator_backend": "deepl",
+                    "api_key_env": "DEEPL_API_KEY",
+                    "target_language": "ru",
+                },
+                include_translator_url=False,
+            )
+
+        status_out = ctx.commands["thinking-to"]["handler"]("status")
+        self.assertIn("backend=deepl", status_out)
+        self.assertIn(
+            "translator_url=https://api-free.deepl.com/v2/translate",
+            status_out,
+        )
+        self.assertNotIn("translator_model=", status_out)
+        self.assertNotIn("warning:", status_out)
+
 
 if __name__ == "__main__":
     unittest.main()

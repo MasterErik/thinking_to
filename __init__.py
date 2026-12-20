@@ -442,13 +442,27 @@ def _format_status(
     s = runtime.pipeline.settings
     stats = runtime.pipeline.get_stats()
     state_label = "on" if s.enabled else "off"
-    url_display = s.translator_url if s.translator_url else "<missing>"
+    backend_display = (s.translator_backend or "openai").strip().lower() or "openai"
+    url_display = (
+        s.effective_translator_url if s.effective_translator_url else "<missing>"
+    )
     lang_display = s.target_language if s.target_language else "<missing>"
     circuit_open = bool(stats.get("circuit_open", False))
 
+    if backend_display == "deepl":
+        header_line = (
+            f"thinking-to: {state_label} | backend={backend_display} "
+            f"| target_language={lang_display} | translator_url={url_display}"
+        )
+    else:
+        header_line = (
+            f"thinking-to: {state_label} | backend={backend_display} "
+            f"| target_language={lang_display} "
+            f"| translator_model={s.translator_model} | translator_url={url_display}"
+        )
+
     lines = [
-        f"thinking-to: {state_label} | target_language={lang_display} "
-        f"| translator_model={s.translator_model} | translator_url={url_display}",
+        header_line,
         f"options: auto_detect_language={str(s.auto_detect_language).lower()} "
         f"| adaptive_chunking={str(s.adaptive_chunking).lower()} "
         f"| max_concurrency={s.max_concurrency} "
