@@ -12,6 +12,7 @@ import json
 import logging
 import sys
 import threading
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -92,26 +93,176 @@ _SET_LANGUAGE_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
+@dataclass(slots=True)
+class SessionState:
+    """Per-session stream sequence, active stream, pending reasoning, and turn tracking."""
+
+    stream_seq: int = 0
+    active_stream_id: Optional[str] = None
+    active_streams: set[str] = field(default_factory=set)
+    pending_reasoning: set[str] = field(default_factory=set)
+    turn_streams: dict[str, list[str]] = field(default_factory=dict)
+
+    def next_stream_id(self) -> str:
+        self.stream_seq += 1
+        stream_id = f"seq-{self.stream_seq}"
+        self.active_stream_id = stream_id
+        return stream_id
+
+    def get_or_alloc_stream_id(self, *, clear_active: bool = False) -> str:
+        stream_id = self.active_stream_id
+        if stream_id is None:
+            self.stream_seq += 1
+            stream_id = f"seq-{self.stream_seq}"
+            if not clear_active:
+                self.active_stream_id = stream_id
+        elif clear_active:
+            self.active_stream_id = None
+        return stream_id
+
+    def pop_active_stream_id(self) -> Optional[str]:
+        stream_id = self.active_stream_id
+        self.active_stream_id = None
+        return stream_id
+
+    def track_stream(
+        self,
+        stream_id: str,
+        *,
+        turn_id: Optional[str] = None,
+    ) -> None:
+        self.active_streams.add(stream_id)
+        if turn_id:
+            lst = self.turn_streams.setdefault(turn_id, [])
+            if stream_id not in lst:
+                lst.append(stream_id)
+
+    def mark_pending_reasoning(
+        self,
+        stream_id: str,
+        *,
+        turn_id: Optional[str] = None,
+    ) -> None:
+        self.track_stream(stream_id, turn_id=turn_id)
+        self.pending_reasoning.add(stream_id)
+
+    def pop_pending_for_text(
+        self,
+        *,
+        explicit_stream_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        iteration: Any = None,
+    ) -> list[str]:
+        """Return and clear pending-reasoning stream IDs matching a text delta without allocating seq-N."""
+        if not self.pending_reasoning:
+            return []
+
+        matched: list[str] = []
+        if explicit_stream_id:
+            if explicit_stream_id in self.pending_reasoning:
+                matched.append(explicit_stream_id)
+        elif turn_id:
+            if iteration is not None:
+                exact = f"{turn_id}:{iteration}"
+                if exact in self.pending_reasoning:
+                    matched.append(exact)
+                elif turn_id in self.pending_reasoning:
+                    matched.append(turn_id)
+            else:
+                prefix = f"{turn_id}:"
+                for sid in list(self.pending_reasoning):
+                    if sid == turn_id or sid.startswith(prefix):
+                        matched.append(sid)
+        else:
+            if self.active_stream_id and self.active_stream_id in self.pending_reasoning:
+                matched.append(self.active_stream_id)
+            else:
+                matched.extend(list(self.pending_reasoning))
+
+        for sid in matched:
+            self.pending_reasoning.discard(sid)
+        return matched
+
+    def resolve_end_streams(
+        self,
+        *,
+        explicit_stream_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        iteration: Any = None,
+    ) -> list[str]:
+        """Resolve and clear stream IDs to end on ``on_stream_end``, handling turn_id vs turn_id:iteration."""
+        to_end: list[str] = []
+
+        if explicit_stream_id:
+            to_end.append(explicit_stream_id)
+            for tid, lst in list(self.turn_streams.items()):
+                if explicit_stream_id in lst:
+                    lst.remove(explicit_stream_id)
+                    if not lst:
+                        self.turn_streams.pop(tid, None)
+        elif turn_id:
+            tracked = self.turn_streams.get(turn_id)
+            if iteration is not None:
+                exact = f"{turn_id}:{iteration}"
+                to_end.append(exact)
+                if tracked is not None:
+                    if exact in tracked:
+                        tracked.remove(exact)
+                    elif turn_id in tracked:
+                        # Stream was opened without iteration but closed with iteration.
+                        to_end.append(turn_id)
+                        tracked.remove(turn_id)
+                    if not tracked:
+                        self.turn_streams.pop(turn_id, None)
+            else:
+                if tracked:
+                    to_end.extend(tracked)
+                    self.turn_streams.pop(turn_id, None)
+                else:
+                    to_end.append(turn_id)
+        else:
+            if self.active_stream_id is not None:
+                to_end.append(self.active_stream_id)
+                self.active_stream_id = None
+
+        for sid in to_end:
+            self.active_streams.discard(sid)
+            self.pending_reasoning.discard(sid)
+            if self.active_stream_id == sid:
+                self.active_stream_id = None
+
+        return to_end
+
+    def is_idle(self) -> bool:
+        """Return True when this session has no active, pending, or turn-tracked streams."""
+        return (
+            self.active_stream_id is None
+            and not self.active_streams
+            and not self.pending_reasoning
+            and not self.turn_streams
+        )
+
+
 class _PluginRuntime:
     """Holds the active translation pipeline and per-session stream tracking."""
 
     def __init__(self, pipeline: ReasoningPipeline) -> None:
         self.pipeline = pipeline
         self._stream_lock = threading.Lock()
-        self._stream_seq: dict[tuple[str, str], int] = {}
-        self._active_stream_id: dict[tuple[str, str], str] = {}
-        self._active_streams: dict[tuple[str, str], set[str]] = {}
-        self._pending_reasoning: dict[tuple[str, str], set[str]] = {}
-        self._turn_streams: dict[tuple[str, str, str], list[str]] = {}
+        self._sessions: dict[tuple[str, str], SessionState] = {}
+
+    def _get_or_create_session(self, home_key: str, session_id: str) -> SessionState:
+        """Return existing SessionState or create one (caller must hold ``_stream_lock``)."""
+        session_key = (home_key, session_id)
+        state = self._sessions.get(session_key)
+        if state is None:
+            state = SessionState()
+            self._sessions[session_key] = state
+        return state
 
     def next_stream_id(self, home_key: str, session_id: str) -> str:
-        session_key = (home_key, session_id)
         with self._stream_lock:
-            seq = self._stream_seq.get(session_key, 0) + 1
-            self._stream_seq[session_key] = seq
-            stream_id = f"seq-{seq}"
-            self._active_stream_id[session_key] = stream_id
-            return stream_id
+            return self._get_or_create_session(home_key, session_id).next_stream_id()
 
     def get_or_alloc_stream_id(
         self,
@@ -120,28 +271,24 @@ class _PluginRuntime:
         *,
         clear_active: bool = False,
     ) -> str:
-        session_key = (home_key, session_id)
         with self._stream_lock:
-            stream_id = self._active_stream_id.get(session_key)
-            if stream_id is None:
-                seq = self._stream_seq.get(session_key, 0) + 1
-                self._stream_seq[session_key] = seq
-                stream_id = f"seq-{seq}"
-                if not clear_active:
-                    self._active_stream_id[session_key] = stream_id
-            elif clear_active:
-                self._active_stream_id.pop(session_key, None)
-            return stream_id
+            return self._get_or_create_session(
+                home_key, session_id
+            ).get_or_alloc_stream_id(clear_active=clear_active)
 
     def pop_active_stream_id(self, home_key: str, session_id: str) -> Optional[str]:
         session_key = (home_key, session_id)
         with self._stream_lock:
-            return self._active_stream_id.pop(session_key, None)
+            state = self._sessions.get(session_key)
+            if state is None:
+                return None
+            return state.pop_active_stream_id()
 
     def peek_active_stream_id(self, home_key: str, session_id: str) -> Optional[str]:
         session_key = (home_key, session_id)
         with self._stream_lock:
-            return self._active_stream_id.get(session_key)
+            state = self._sessions.get(session_key)
+            return state.active_stream_id if state is not None else None
 
     def track_stream(
         self,
@@ -151,19 +298,16 @@ class _PluginRuntime:
         *,
         turn_id: Optional[str] = None,
     ) -> None:
-        session_key = (home_key, session_id)
         with self._stream_lock:
-            self._active_streams.setdefault(session_key, set()).add(stream_id)
-            if turn_id:
-                tkey = (home_key, session_id, turn_id)
-                lst = self._turn_streams.setdefault(tkey, [])
-                if stream_id not in lst:
-                    lst.append(stream_id)
+            self._get_or_create_session(home_key, session_id).track_stream(
+                stream_id, turn_id=turn_id
+            )
 
     def is_session_stream_active(self, home_key: str, session_id: str) -> bool:
         session_key = (home_key, session_id)
         with self._stream_lock:
-            return bool(self._active_streams.get(session_key))
+            state = self._sessions.get(session_key)
+            return bool(state.active_streams) if state is not None else False
 
     def mark_pending_reasoning(
         self,
@@ -173,20 +317,16 @@ class _PluginRuntime:
         *,
         turn_id: Optional[str] = None,
     ) -> None:
-        session_key = (home_key, session_id)
         with self._stream_lock:
-            self._active_streams.setdefault(session_key, set()).add(stream_id)
-            self._pending_reasoning.setdefault(session_key, set()).add(stream_id)
-            if turn_id:
-                tkey = (home_key, session_id, turn_id)
-                lst = self._turn_streams.setdefault(tkey, [])
-                if stream_id not in lst:
-                    lst.append(stream_id)
+            self._get_or_create_session(home_key, session_id).mark_pending_reasoning(
+                stream_id, turn_id=turn_id
+            )
 
     def has_pending_reasoning(self, home_key: str, session_id: str) -> bool:
         session_key = (home_key, session_id)
         with self._stream_lock:
-            return bool(self._pending_reasoning.get(session_key))
+            state = self._sessions.get(session_key)
+            return bool(state.pending_reasoning) if state is not None else False
 
     def pop_pending_for_text(
         self,
@@ -200,38 +340,14 @@ class _PluginRuntime:
         """Return and clear pending-reasoning stream IDs matching a text delta without allocating seq-N."""
         session_key = (home_key, session_id)
         with self._stream_lock:
-            pending = self._pending_reasoning.get(session_key)
-            if not pending:
+            state = self._sessions.get(session_key)
+            if state is None:
                 return []
-
-            matched: list[str] = []
-            if explicit_stream_id:
-                if explicit_stream_id in pending:
-                    matched.append(explicit_stream_id)
-            elif turn_id:
-                if iteration is not None:
-                    exact = f"{turn_id}:{iteration}"
-                    if exact in pending:
-                        matched.append(exact)
-                    elif turn_id in pending:
-                        matched.append(turn_id)
-                else:
-                    prefix = f"{turn_id}:"
-                    for sid in list(pending):
-                        if sid == turn_id or sid.startswith(prefix):
-                            matched.append(sid)
-            else:
-                active_sid = self._active_stream_id.get(session_key)
-                if active_sid and active_sid in pending:
-                    matched.append(active_sid)
-                else:
-                    matched.extend(list(pending))
-
-            for sid in matched:
-                pending.discard(sid)
-            if not pending:
-                self._pending_reasoning.pop(session_key, None)
-            return matched
+            return state.pop_pending_for_text(
+                explicit_stream_id=explicit_stream_id,
+                turn_id=turn_id,
+                iteration=iteration,
+            )
 
     def resolve_and_clear_end_streams(
         self,
@@ -245,67 +361,30 @@ class _PluginRuntime:
         """Resolve stream IDs to end on ``on_stream_end``, handling turn_id vs turn_id:iteration."""
         session_key = (home_key, session_id)
         with self._stream_lock:
-            active_set = self._active_streams.get(session_key)
-            pending_set = self._pending_reasoning.get(session_key)
-            to_end: list[str] = []
-
-            if explicit_stream_id:
-                to_end.append(explicit_stream_id)
-                for tkey, lst in list(self._turn_streams.items()):
-                    if tkey[0] == home_key and tkey[1] == session_id and explicit_stream_id in lst:
-                        lst.remove(explicit_stream_id)
-                        if not lst:
-                            self._turn_streams.pop(tkey, None)
-            elif turn_id:
-                tkey = (home_key, session_id, turn_id)
-                tracked = self._turn_streams.get(tkey)
-                if iteration is not None:
-                    exact = f"{turn_id}:{iteration}"
-                    to_end.append(exact)
-                    if tracked is not None:
-                        if exact in tracked:
-                            tracked.remove(exact)
-                        elif turn_id in tracked:
-                            # Stream was opened without iteration but closed with iteration.
-                            to_end.append(turn_id)
-                            tracked.remove(turn_id)
-                        if not tracked:
-                            self._turn_streams.pop(tkey, None)
-                else:
-                    if tracked:
-                        to_end.extend(tracked)
-                        self._turn_streams.pop(tkey, None)
-                    else:
-                        to_end.append(turn_id)
-            else:
-                active_sid = self._active_stream_id.pop(session_key, None)
-                if active_sid is not None:
-                    to_end.append(active_sid)
-
-            for sid in to_end:
-                if active_set is not None:
-                    active_set.discard(sid)
-                if pending_set is not None:
-                    pending_set.discard(sid)
-            if active_set is not None and not active_set:
-                self._active_streams.pop(session_key, None)
-            if pending_set is not None and not pending_set:
-                self._pending_reasoning.pop(session_key, None)
-
+            state = self._sessions.get(session_key)
+            if state is None:
+                if explicit_stream_id:
+                    return [explicit_stream_id]
+                if turn_id:
+                    return (
+                        [f"{turn_id}:{iteration}"]
+                        if iteration is not None
+                        else [turn_id]
+                    )
+                return []
+            to_end = state.resolve_end_streams(
+                explicit_stream_id=explicit_stream_id,
+                turn_id=turn_id,
+                iteration=iteration,
+            )
+            if state.is_idle() and state.stream_seq == 0:
+                self._sessions.pop(session_key, None)
             return to_end
 
     def clear_session(self, home_key: str, session_id: str) -> None:
-        """Prune all stream sequence counters, active streams, and pending state for a session."""
-        session_key = (home_key, session_id)
+        """Atomically prune all stream sequence counters, active streams, and pending state for a session."""
         with self._stream_lock:
-            self._stream_seq.pop(session_key, None)
-            self._active_stream_id.pop(session_key, None)
-            self._active_streams.pop(session_key, None)
-            self._pending_reasoning.pop(session_key, None)
-            for tkey in [
-                k for k in self._turn_streams if k[0] == home_key and k[1] == session_id
-            ]:
-                self._turn_streams.pop(tkey, None)
+            self._sessions.pop((home_key, session_id), None)
 
 
 _RUNTIME_SLOT: SingletonSlot[_PluginRuntime] = SingletonSlot()

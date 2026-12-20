@@ -634,8 +634,7 @@ class TestPluginEntryPoint(unittest.TestCase):
                 delta=f"token {i}",
             )
 
-        self.assertEqual(rt._stream_seq, {})
-        self.assertEqual(rt._active_stream_id, {})
+        self.assertEqual(rt._sessions, {})
         self.assertEqual(len(self.server.requests), 0)
 
     def test_turn_id_vs_turn_id_iteration_mismatch_handled_on_stream_end(self) -> None:
@@ -924,12 +923,8 @@ class TestPluginEntryPoint(unittest.TestCase):
             self.assertFalse(spy_end.call_args_list[1].kwargs["wait"])
             self.assertFalse(spy_sess_end.call_args_list[0].kwargs["wait"])
 
-        # All per-session runtime maps and language overrides must be pruned
-        self.assertEqual(rt._stream_seq, {})
-        self.assertEqual(rt._active_stream_id, {})
-        self.assertEqual(rt._active_streams, {})
-        self.assertEqual(rt._pending_reasoning, {})
-        self.assertEqual(rt._turn_streams, {})
+        # All per-session runtime state and language overrides must be pruned atomically
+        self.assertEqual(rt._sessions, {})
         self.assertIsNone(rt.pipeline.get_session_language("sess-seq"))
 
         records = self._wait_for_records(2, session_id="sess-seq")
@@ -1008,6 +1003,137 @@ class TestPluginEntryPoint(unittest.TestCase):
         self.assertIn("Usage:", cmd("lang"))
         self.assertIn("Usage:", cmd("unknown-subcommand"))
         self.assertTrue(all(k != "model" for k, _ in ctx.set_config_calls))
+
+    def test_session_state_dataclass_and_multi_session_isolation(self) -> None:
+        SessionState = self.plugin_mod.SessionState
+        st = SessionState()
+        self.assertFalse(hasattr(st, "__dict__"))  # @dataclass(slots=True)
+        self.assertTrue(st.is_idle())
+
+        # Direct helper verification
+        self.assertEqual(st.next_stream_id(), "seq-1")
+        st.mark_pending_reasoning("seq-1", turn_id="t-1")
+        self.assertFalse(st.is_idle())
+        self.assertEqual(st.pop_pending_for_text(), ["seq-1"])
+        self.assertEqual(st.pending_reasoning, set())
+        self.assertEqual(st.resolve_end_streams(turn_id="t-1"), ["seq-1"])
+        self.assertTrue(st.is_idle())
+        self.assertEqual(st.stream_seq, 1)
+
+        # Multi-session isolation via hooks (same turn_id across two sessions & two homes)
+        ctx = self._register_with_temp_store({"buffer_min_chars": 200})
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        assert rt is not None
+
+        ctx.hooks["on_stream_start"](
+            hermes_home_key="home-1", session_id="s-shared", turn_id="t-same", iteration=0
+        )
+        ctx.hooks["on_stream_delta"](
+            hermes_home_key="home-1",
+            session_id="s-shared",
+            turn_id="t-same",
+            iteration=0,
+            kind="reasoning",
+            delta="Home 1 thought.",
+        )
+        ctx.hooks["on_stream_start"](
+            hermes_home_key="home-2", session_id="s-shared", turn_id="t-same", iteration=0
+        )
+        ctx.hooks["on_stream_delta"](
+            hermes_home_key="home-2",
+            session_id="s-shared",
+            turn_id="t-same",
+            iteration=0,
+            kind="reasoning",
+            delta="Home 2 thought.",
+        )
+        ctx.hooks["on_stream_start"](hermes_home_key="home-1", session_id="s-other")
+        ctx.hooks["on_stream_delta"](
+            hermes_home_key="home-1",
+            session_id="s-other",
+            kind="reasoning",
+            delta="Other session seq thought.",
+        )
+
+        self.assertEqual(
+            set(rt._sessions.keys()),
+            {("home-1", "s-shared"), ("home-2", "s-shared"), ("home-1", "s-other")},
+        )
+        s1 = rt._sessions[("home-1", "s-shared")]
+        s2 = rt._sessions[("home-2", "s-shared")]
+        s_other = rt._sessions[("home-1", "s-other")]
+        self.assertEqual(s1.turn_streams, {"t-same": ["t-same:0"]})
+        self.assertEqual(s2.turn_streams, {"t-same": ["t-same:0"]})
+        self.assertEqual(s_other.stream_seq, 1)
+        self.assertEqual(s_other.active_stream_id, "seq-1")
+
+        # Ending home-1/s-shared leaves home-2/s-shared and home-1/s-other untouched
+        ctx.hooks["on_stream_end"](
+            hermes_home_key="home-1", session_id="s-shared", turn_id="t-same", iteration=0
+        )
+        self.assertNotIn(("home-1", "s-shared"), rt._sessions)
+        self.assertIn(("home-2", "s-shared"), rt._sessions)
+        self.assertEqual(
+            rt._sessions[("home-2", "s-shared")].turn_streams,
+            {"t-same": ["t-same:0"]},
+        )
+        self.assertEqual(rt._sessions[("home-1", "s-other")].active_stream_id, "seq-1")
+
+        # Atomic cleanup of home-1/s-other on on_session_end leaves home-2/s-shared intact
+        ctx.hooks["on_session_end"](hermes_home_key="home-1", session_id="s-other")
+        self.assertEqual(set(rt._sessions.keys()), {("home-2", "s-shared")})
+
+        # Closing home-2/s-shared leaves zero leaked entries in rt._sessions
+        ctx.hooks["on_stream_end"](
+            hermes_home_key="home-2", session_id="s-shared", turn_id="t-same"
+        )
+        self.assertEqual(rt._sessions, {})
+
+    def test_session_state_turn_id_cleanup_and_explicit_stream_id(self) -> None:
+        ctx = self._register_with_temp_store({"buffer_min_chars": 200})
+        rt = self.plugin_mod._RUNTIME_SLOT.peek()
+        assert rt is not None
+
+        # Multiple iterations under same turn_id plus explicit stream_id under another turn
+        ctx.hooks["on_stream_start"](
+            hermes_home_key="h1", session_id="s1", turn_id="t-multi", iteration=0
+        )
+        ctx.hooks["on_stream_start"](
+            hermes_home_key="h1", session_id="s1", turn_id="t-multi", iteration=1
+        )
+        ctx.hooks["on_stream_start"](
+            hermes_home_key="h1", session_id="s1", stream_id="custom-sid", turn_id="t-custom"
+        )
+        state = rt._sessions[("h1", "s1")]
+        self.assertEqual(state.turn_streams["t-multi"], ["t-multi:0", "t-multi:1"])
+        self.assertEqual(state.turn_streams["t-custom"], ["custom-sid"])
+
+        # Closing explicit stream_id removes only its turn_streams entry inside this session
+        ctx.hooks["on_stream_end"](
+            hermes_home_key="h1", session_id="s1", stream_id="custom-sid"
+        )
+        self.assertNotIn("t-custom", state.turn_streams)
+        self.assertEqual(state.turn_streams["t-multi"], ["t-multi:0", "t-multi:1"])
+        self.assertIn(("h1", "s1"), rt._sessions)
+
+        # Closing iteration 0 leaves iteration 1 tracked
+        ctx.hooks["on_stream_end"](
+            hermes_home_key="h1", session_id="s1", turn_id="t-multi", iteration=0
+        )
+        self.assertEqual(state.turn_streams["t-multi"], ["t-multi:1"])
+        self.assertIn(("h1", "s1"), rt._sessions)
+
+        # Closing iteration 1 makes state idle (stream_seq == 0) -> auto-pruned from _sessions
+        ctx.hooks["on_stream_end"](
+            hermes_home_key="h1", session_id="s1", turn_id="t-multi", iteration=1
+        )
+        self.assertEqual(rt._sessions, {})
+
+        # Calling on_stream_end for an untracked session never leaks into rt._sessions
+        ctx.hooks["on_stream_end"](
+            hermes_home_key="h1", session_id="s-never-started", turn_id="t-ghost", iteration=0
+        )
+        self.assertEqual(rt._sessions, {})
 
 
 if __name__ == "__main__":
