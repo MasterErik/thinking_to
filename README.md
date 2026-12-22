@@ -9,12 +9,13 @@ Translates LLM internal reasoning streams (`kind="reasoning"`) into a required `
 ## Install
 
 ```bash
-hermes plugins install MasterErik/thinking_to
+hermes plugins install thinking-to # from the Hermes Plugin Catalog (or MasterErik/thinking_to)
 hermes plugins enable thinking-to
-python install.py
+hermes config set display.platforms.cli.show_reasoning false
+hermes config set plugins.stream_reasoning_deltas true
 ```
 
-Or copy/link the directory into `~/.hermes/plugins/thinking-to` (or `$HERMES_HOME/plugins/thinking-to`) and run:
+Alternatively, run `python install.py` from the plugin directory to apply those two `hermes config set` settings, or copy/link the directory into `~/.hermes/plugins/thinking-to` (or `$HERMES_HOME/plugins/thinking-to`) and run:
 
 ```bash
 hermes plugins validate .
@@ -23,7 +24,7 @@ hermes config set display.platforms.cli.show_reasoning false
 hermes config set plugins.stream_reasoning_deltas true
 ```
 
-Stock `hermes plugins install` does not execute post-install scripts automatically, so run `python install.py` (or the two `hermes config set` commands above) as part of installation.
+Stock `hermes plugins install` does not execute post-install scripts automatically, so configure those two settings (via `hermes config set` or `python install.py`) as part of installation.
 
 ## Configure (`~/.hermes/config.yaml`)
 
@@ -140,6 +141,14 @@ When `write_live_log: true`, output is also appended to `<hermes_home>/plugin-da
 ```powershell
 Get-Content "$env:USERPROFILE\.hermes\plugin-data\thinking-to\live.log" -Wait -Tail 30
 ```
+
+## Disclosure
+
+- **Network calls to third-party services:** When enabled and active, reasoning text emitted by the main model (`kind="reasoning"`) — along with a short read-only trailing source context — is sent over HTTP/HTTPS to the user-configured `translator_url` (`translator_backend: "openai"`) or to DeepL API v2 (`https://api-free.deepl.com/v2/translate` / `https://api.deepl.com/v2/translate`, or an explicit `translator_url`). Zero translator requests are made when the plugin is disabled or inactive, when the main model emits no reasoning deltas, or for blank, pure-code, or English-target chunks.
+- **Local storage and config reads:** Stores recent translated entries (up to `keep_history_count`, default `50`; skipped when `0`) in SQLite via `plugins.plugin_storage.plugin_db("thinking-to")` under `<hermes_home>/plugin-data/thinking-to/`, and appends to `<hermes_home>/plugin-data/thinking-to/live.log` only when `write_live_log: true` (default `false`). Reads Hermes display/plugin settings (`display.platforms.cli.show_reasoning`, `display.show_reasoning`, `plugins.stream_reasoning_deltas`) read-only for the activation gate; `/thinking-to` commands and `set_thinking_language` persist only this plugin's settings via `ctx.set_config`.
+- **Background threads:** Spawns per-stream daemon worker threads (and up to `max_concurrency`, clamped `1..4`, bounded concurrent translation workers per stream) inside copied `contextvars` contexts so translation does not block the main stream. Idle workers exit automatically and all workers shut down cleanly on `on_unload`.
+- **Credentials:** Resolves the configured secret name (`api_key_env`) exclusively via `agent.secret_scope.get_secret`. Never reads `.env`, `auth.json`, or `os.environ` directly, never stores raw API keys in config, and never logs secrets.
+- **Shell commands, telemetry, and approvals:** Plugin runtime code runs no shell commands or subprocesses, collects no telemetry, never patches Hermes core or modifies provider message history/signatures, and never bypasses Hermes approval guards. The optional manual helper script `install.py` invokes `hermes config set` for `display.platforms.cli.show_reasoning=false` and `plugins.stream_reasoning_deltas=true` only when run explicitly by the user.
 
 ## Docs & Tests
 
